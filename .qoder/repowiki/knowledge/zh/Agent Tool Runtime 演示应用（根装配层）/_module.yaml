@@ -1,0 +1,14 @@
+schema_version: 1
+module_path: ""
+title: Agent Tool Runtime 演示应用（根装配层）
+scope:
+    - README.md
+    - .gitignore
+    - main.py
+    - pytest.ini
+    - requirements.txt
+    - .env
+    - .env.example
+source_files: []
+depends_on: []
+related_to: []

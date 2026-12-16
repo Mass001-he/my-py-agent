@@ -1,0 +1,12 @@
+schema_version: 1
+module_path: agent_app
+title: Agent 运行循环与应用配置
+scope:
+    - agent/
+    - app/
+source_files: []
+depends_on: []
+related_to:
+    - path: llm
+    - path: tests
+    - path: tool_runtime
