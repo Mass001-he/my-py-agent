@@ -1,0 +1,42 @@
+{
+  "servers": [
+    {
+      "id": "demo",
+      "enabled": true,
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "your_mcp_server"],
+      "env_allowlist": ["API_TOKEN_ENV_NAME"],
+      "ttl_s": 300,
+      "timeout_s": 8,
+      "connect_timeout_s": 10,
+      "fail_policy": "fail_fast",
+      "default_risk": "MEDIUM",
+      "permissions": [],
+      "include_tools": ["echo"],
+      "exclude_tools": [],
+      "expose_to_profiles": ["ops"],
+      "on_schema_change": "freeze",
+      "auto_expose_new_tools": false
+    },
+    {
+      "id": "remote_docs",
+      "enabled": false,
+      "transport": "streamable_http",
+      "url": "https://example.com/mcp",
+      "headers_env": {
+        "Authorization": "MCP_DOCS_TOKEN"
+      },
+      "ttl_s": 300,
+      "timeout_s": 8,
+      "connect_timeout_s": 10,
+      "fail_policy": "skip",
+      "default_risk": "LOW",
+      "include_tools": ["*"],
+      "exclude_tools": [],
+      "expose_to_profiles": ["customer_service"],
+      "on_schema_change": "freeze",
+      "auto_expose_new_tools": false
+    }
+  ]
+}

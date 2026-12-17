@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp_runtime import MCPServerConfig, MCPToolInfo
+from mcp_source import MCPServerConfig, MCPToolInfo
 from tool_runtime.context import ToolContext
 
 MCP_TOOL = "mcp_demo_echo"

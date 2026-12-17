@@ -48,7 +48,7 @@ import asyncio  # 用来驱动 async 的 AgentLoop.run()
 import json  # 打印 schema / 消息序列 / 压缩结果时的序列化
 import sys  # 拿到 stdout / stderr，做编码兜底
 from dataclasses import dataclass, replace  # AppState 用 dataclass；Settings 用 replace 派生
-from typing import Any, Sequence  # 类型注解
+from typing import Any, Mapping, Sequence  # 类型注解
 
 # ---- Agent 编排层：只负责“问 LLM -> 执行工具 -> 回喂结果”的闭环，不认识具体工具实现 ----
 from agent.loop import AgentLoop, AgentRunResult
@@ -74,6 +74,7 @@ from tool_runtime.capability import (
     resolve_profile_for_role,  # 按“租户 + 角色”解析能力面
     resolve_tenant,  # 按 id 解析租户
 )
+from tool_runtime.catalog import ToolCatalog  # 目录治理：基础能力面 + 来源 overlay 的单一所有者
 from tool_runtime.context import ToolContext  # 可信调用上下文（身份 / 权限 / 预算）
 from tool_runtime.errors import ToolExecutionError  # 结构化业务错误
 from tool_runtime.logging_utils import setup_logging  # 结构化 JSON Lines 日志
@@ -239,6 +240,7 @@ class AppState:
         profile: 当前能力面（决定模型可见的工具与钉住的版本），REPL 可切换。
         tenant: 当前租户策略（角色 -> 能力面），REPL 切换能力面时用不到它，但便于展示。
         ctx: 默认调用上下文（权限/审批可被 REPL 命令修改）。
+        catalog: 工具目录：基础能力面 + 来源 overlay 的单一所有者（REPL 列表/切换都读它）。
         trace: 是否打印 trace 细节。
         last_result: 上一轮运行的完整结果（供 /messages 查看）。
 
@@ -257,6 +259,7 @@ class AppState:
     profile: CapabilityProfile  # 当前能力面：白名单 + 每工具钉住的版本
     tenant: TenantPolicy  # 当前租户策略（只用于展示归属，不参与裁剪）
     ctx: ToolContext  # 可信身份上下文：user / tenant / role / profile / permissions
+    catalog: ToolCatalog  # 目录治理：基础能力面 + 来源 overlay 的单一所有者
     trace: bool = False  # 是否在事件里多打印 snapshot_id 等调试字段
     last_result: AgentRunResult | None = None  # 上一轮结果，/messages 命令用
 
@@ -301,6 +304,7 @@ def _resolve_profile(
     settings: Settings,
     tenant: TenantPolicy,
     role: str,
+    profiles: Mapping[str, CapabilityProfile] | None = None,
 ) -> CapabilityProfile:
     """解析本次运行的能力面：显式指定优先，否则按“租户 + 角色”映射。
 
@@ -309,6 +313,7 @@ def _resolve_profile(
         settings: 已加载的配置。
         tenant: 已解析的租户策略。
         role: 当前角色。
+        profiles: 可选能力面目录（如 catalog.profiles()）；None 时回退到 DEFAULT_PROFILES。
 
     返回:
         对应的能力面。
@@ -316,13 +321,15 @@ def _resolve_profile(
     异常:
         ValueError: 能力面不存在，或该租户未给该角色配置能力面。
     """
+    # 目录来源：传入合并后的能力面目录则用它，否则用代码内置默认目录
+    available = DEFAULT_PROFILES if profiles is None else profiles
     # 优先级：--profile > .env TOOL_PROFILE；空字串表示“不显式指定”
     explicit = (args.profile or settings.tool_profile or "").strip()
     if explicit:
         # 显式指定：直接按名取，取不到就报错（不允许静默降级到默认能力面）
-        return resolve_profile(explicit, DEFAULT_PROFILES)
+        return resolve_profile(explicit, available)
     # 未指定：走“租户策略里的角色 -> 能力面”映射（真实环境更常见的方式）
-    return resolve_profile_for_role(tenant, role, DEFAULT_PROFILES)
+    return resolve_profile_for_role(tenant, role, available)
 
 
 def build_state(args: argparse.Namespace) -> AppState:
@@ -368,13 +375,15 @@ def build_state(args: argparse.Namespace) -> AppState:
         logger=logger,
         state_store=state_store,
     )
+    # 目录治理：持有基础能力面与（后续）各外部来源 overlay，并协调来源刷新
+    catalog = ToolCatalog(registry=registry, base_profiles=DEFAULT_PROFILES, logger=logger)
 
     # 3) 装配校验：能力面引用的版本、租户引用的能力面必须存在，配置错误要炸在启动期
     #    这是“宁可启动失败，也不要线上默默少一个工具”的具体实现
     try:
         validate_assembly(registry)  # 校验 能力面 -> 注册表 的引用
         tenant = resolve_tenant(tenant_id, DEFAULT_TENANTS)  # 校验 租户是否存在
-        profile = _resolve_profile(args, settings, tenant, role)  # 租户 + 角色 -> 能力面
+        profile = _resolve_profile(args, settings, tenant, role, catalog.profiles())  # 租户 + 角色 -> 能力面
     except ValueError as exc:
         # 统一翻译成 RuntimeError，由 main() 变成退出码 2（不打印堆栈）
         raise RuntimeError(str(exc)) from exc
@@ -422,6 +431,7 @@ def build_state(args: argparse.Namespace) -> AppState:
         profile=profile,  # 决定模型能看到哪些工具、每个工具用哪个版本
         max_turns=settings.max_turns,  # 防模型无限调用工具的硬上限
         on_event=make_event_printer(args.trace),  # 把内部事件渲染成 CLI 输出
+        catalog=catalog,  # 每轮动态解析能力面并协调来源刷新（repin 即时生效）
     )
 
     # 身份四项（user/tenant/role/profile）全部来自宿主，模型参数无法影响
@@ -445,6 +455,7 @@ def build_state(args: argparse.Namespace) -> AppState:
         profile=profile,
         tenant=tenant,
         ctx=ctx,
+        catalog=catalog,
         trace=args.trace,
     )
 
@@ -644,8 +655,9 @@ def run_repl(state: AppState) -> None:
                 continue
             # /profiles：列出所有可用能力面及其钉版，用 * 标出当前那个
             if command == "/profiles":
-                for name in sorted(DEFAULT_PROFILES):  # 排序保证输出稳定
-                    profile = DEFAULT_PROFILES[name]
+                profiles = state.catalog.profiles()  # 合并后的目录（含来源 overlay）
+                for name in sorted(profiles):  # 排序保证输出稳定
+                    profile = profiles[name]
                     marker = "*" if profile.name == state.profile.name else " "
                     # 把 {工具: 版本} 拼成 “工具@版本” 的可读列表
                     pins = ", ".join(f"{tool}@{profile.pinned_version(tool)}" for tool in profile.tool_names())
@@ -658,7 +670,7 @@ def run_repl(state: AppState) -> None:
                     print(f"  当前能力面：{state.profile.name}（/profiles 查看全部）")
                     continue
                 try:
-                    profile = resolve_profile(rest, DEFAULT_PROFILES)  # 不存在会抛 ValueError
+                    profile = resolve_profile(rest, state.catalog.profiles())  # 不存在会抛 ValueError
                 except ValueError as exc:
                     print(f"  {exc}")  # 只展示可修复的提示，不中断 REPL
                     continue

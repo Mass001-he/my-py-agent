@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 
-from mcp_runtime import (
+from mcp_source import (
     FakeMCPClient,
     MCPConfig,
     MCPConnectionError,
@@ -16,6 +16,7 @@ from mcp_runtime import (
     version_from_signature,
 )
 from tool_runtime.capability import CapabilityProfile
+from tool_runtime.catalog import ToolCatalog
 from tool_runtime.errors import ToolErrorCode
 from tool_runtime.models import ToolCall, ToolReleaseStatus
 from tool_runtime.registry import ToolRegistry
@@ -42,14 +43,16 @@ def _setup(*, server_overrides: dict | None = None, ttl_s: float = 10.0):
     params = {"ttl_s": ttl_s}
     params.update(server_overrides or {})
     cfg = server_config(**params)
-    host = MCPHost(registry, MCPConfig(servers=(cfg,)), lambda _cfg: client)
+    # 注入带基础能力面的 catalog：Host 的 overlay/版本治理统一委托给它
+    catalog = ToolCatalog(registry=registry, base_profiles={"ops": CapabilityProfile(name="ops", tools={})})
+    host = MCPHost(registry, MCPConfig(servers=(cfg,)), lambda _cfg: client, catalog=catalog)
     run(host.start())
     return registry, client, host, clock
 
 
 def _profile(host: MCPHost) -> CapabilityProfile:
-    """按当前 overlay 重新合并出 ops 能力面（repin 后需要重新 build_profiles 才生效）。"""
-    return host.build_profiles({"ops": CapabilityProfile(name="ops", tools={})})["ops"]
+    """从 catalog 动态解析 ops 能力面（overlay 变更即时可见，无需重新合并）。"""
+    return host.catalog.profile("ops")
 
 
 def _snapshot(registry: ToolRegistry, host: MCPHost):
@@ -139,7 +142,7 @@ def test_schema_change_freeze_retires_old_and_keeps_pin() -> None:
         assert registry.release_status(MCP_TOOL, v1) is ToolReleaseStatus.RETIRED
         assert registry.release_status(MCP_TOOL, v2) is ToolReleaseStatus.ACTIVE
         # freeze：overlay 继续钉旧版本
-        assert host.profile_overlays() == {"ops": {MCP_TOOL: v1}}
+        assert host.catalog.overlays == {"ops": {MCP_TOOL: v1}}
         assert registry.build_snapshot(profile=_profile(host), ctx=make_ctx()).names() == []
 
         # 旧快照调用明确返回 TOOL_RETIRED，绝不静默改用新版本
@@ -164,7 +167,7 @@ def test_schema_change_repin_switches_overlay_to_new_version() -> None:
         run(host.ensure_fresh())
 
         v2 = version_from_signature(normalize_input_schema(ECHO_SCHEMA_V2))
-        assert host.profile_overlays() == {"ops": {MCP_TOOL: v2}}
+        assert host.catalog.overlays == {"ops": {MCP_TOOL: v2}}
         assert registry.release_status(MCP_TOOL, v1) is ToolReleaseStatus.RETIRED
 
         snapshot_v2 = _snapshot(registry, host)
@@ -210,10 +213,10 @@ def test_removed_tool_is_retired_and_new_tool_not_auto_exposed() -> None:
         run(host.ensure_fresh())
 
         assert registry.release_status(MCP_TOOL, v1) is ToolReleaseStatus.RETIRED
-        assert host.profile_overlays().get("ops", {}) == {}
+        assert host.catalog.overlays.get("ops", {}) == {}
         # 新工具已注册，但未暴露给任何 profile
         assert "mcp_demo_ping" in registry.names()
-        assert "mcp_demo_ping" not in host.profile_overlays().get("ops", {})
+        assert "mcp_demo_ping" not in host.catalog.overlays.get("ops", {})
         assert _snapshot(registry, host).names() == []
     finally:
         run(host.aclose())
@@ -233,7 +236,7 @@ def test_new_tool_auto_exposed_when_flag_enabled_and_unchanged_tool_renewed() ->
         assert registry.versions(MCP_TOOL) == [echo_version]
         assert registry.is_expired(MCP_TOOL, echo_version) is False
         assert registry.expires_at(MCP_TOOL, echo_version) == 20.0
-        assert host.profile_overlays() == {
+        assert host.catalog.overlays == {
             "ops": {MCP_TOOL: echo_version, "mcp_demo_ping": ping_version}
         }
         snapshot = _snapshot(registry, host)

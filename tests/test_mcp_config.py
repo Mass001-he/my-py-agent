@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from mcp_runtime.config import MCPConfigError, MCPServerConfig, load_mcp_config
+from mcp_source.config import MCPConfigError, MCPServerConfig, load_mcp_config
 from tool_runtime.models import RiskLevel
 
 

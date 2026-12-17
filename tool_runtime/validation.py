@@ -1,8 +1,8 @@
-"""参数校验层：本地工具以 pydantic v2 为唯一 schema 真相源；MCP 工具使用外部 JSON Schema。
+"""参数校验层：本地工具以 pydantic v2 为唯一 schema 真相源；外部来源工具使用外部 JSON Schema。
 
     1. schema_from_model()          —— 由 Handler.ArgsModel 派生下发给模型的 JSON Schema（剥离 title、强制 additionalProperties=false）
     2. validate_arguments()         —— 把 LLM 原始 arguments 校验成强类型 pydantic 实例
-    3. validate_external_arguments()—— 按外部 JSON Schema 校验（MCP 工具），返回原始 dict
+    3. validate_external_arguments()—— 按外部 JSON Schema 校验（外部来源工具，如 MCP），返回原始 dict
     4. 校验失败统一转成 INVALID_ARGUMENTS + 结构化 details.errors
 
 本地工具保证“模型看到的 schema 与真正执行的校验”永不漂移；外部工具以 server 下发的
@@ -188,10 +188,10 @@ def check_external_schema(parameters: Mapping[str, Any]) -> None:
 
 
 def validate_external_arguments(parameters: Mapping[str, Any], raw_arguments: str | None) -> dict[str, Any]:
-    """按外部 JSON Schema 校验 LLM 参数（MCP 工具路径，不依赖 pydantic）。
+    """按外部 JSON Schema 校验 LLM 参数（外部来源工具路径，不依赖 pydantic）。
 
     参数:
-        parameters: 工具的 JSON Schema（来自 MCP server 的 inputSchema，经 Host 规范化）。
+        parameters: 工具的 JSON Schema（来自外部契约，如 MCP server 的 inputSchema，由适配层规范化）。
         raw_arguments: LLM 返回的 arguments 原始字符串。
 
     返回:

@@ -6,7 +6,7 @@
 - 默认身份：`tenant_id=demo-tenant`、`role=ops` → `profile=ops`（来自 `.env` 的 `TENANT_ID` / `TENANT_ROLE`）
 - 流程图使用 Mermaid 语法，GitHub 与 VS Code Markdown 预览可直接渲染
 - 文中所有终端输出、错误码、字段名均与当前代码一致
-- 相关文档：[tool-lifecycle.md](tool-lifecycle.md)（把注册、发现、执行三个阶段单独拆开讲）
+- 相关文档：[tool-lifecycle.md](tool-lifecycle.md)（把注册、发现、执行三个阶段单独拆开讲）；[mcp-integration.md](mcp-integration.md)（MCP 接入：Host / Client / Server、配置、TTL 与能力面合并）
 
 ---
 
@@ -16,9 +16,9 @@
 2. [名词速查](#2-名词速查)
 3. [图 1：启动与装配](#3-图-1启动与装配)
 4. [图 2：一次对话往返](#4-图-2一次对话往返)
-5. [图 3：单次工具调用的 12 步](#5-图-3单次工具调用的-12-步)
+5. [图 3：单次工具调用的 13 步](#5-图-3单次工具调用的-13-步)
 6. [逐步对照表](#6-逐步对照表)
-7. [四个容易误解的点](#7-四个容易误解的点)
+7. [五个容易误解的点](#7-五个容易误解的点)
 8. [命令与预期结果速查](#8-命令与预期结果速查)
 9. [想改行为时看哪个文件](#9-想改行为时看哪个文件)
 10. [运行提示](#10-运行提示)
@@ -33,10 +33,11 @@
 | 事实 | 原因 |
 |---|---|
 | 模型能看到哪些工具，先由**能力面**决定 | `role → profile` 是一张白名单（工具名 → 钉住版本），不在表里即不可见 |
-| 看到的工具还会被**再裁一次** | 快照按 **能力面 ∧ 启停 ∧ 权限** 三重裁剪，没有权限的工具根本不会出现 |
+| 看到的工具还会被**再裁一次** | 快照按 **能力面 ∧ 启停 ∧ 未超过 TTL（MCP）∧ 权限** 三重裁剪，没有权限或已过期的工具根本不会出现 |
 | 用哪个版本在**轮首**就定死 | 快照条目带 `version`；执行期只按这个版本取实现，绝不重新挑"最新版" |
 | 数据落在哪个库，由**租户**决定 | Handler 只从 `ctx.tenant_id` 解析 `data/tenants/<tenant_id>/demo.db`，不持有任何全局路径 |
 | 拒绝不会崩，也不泄露内部信息 | 失败收敛成 `ToolResultMessage` 回喂模型；缺失权限全集、版本表、租户等只进 `internal_details` 与日志 |
+| 外部 MCP 工具不是另一套通道 | Host 发现后注册进同一 Registry，标注 `source` 与 `ttl_s`，同样经 Snapshot → Runtime 执行；TTL 到期未刷新时返回 `TOOL_EXPIRED` |
 | 一句话 | **注册 ≠ 可见；可见 ≠ 可用；可用 ≠ 想用哪个版本就用哪个版本。** |
 
 ---
@@ -56,9 +57,12 @@
 | snapshot_id | 快照指纹 `snap-xxxxxxxxxxxx`，材料含 tenant / profile / 版本 / 签名 | `ToolRegistry._snapshot_id` |
 | ToolContext | 调用上下文：`user_id` / `tenant_id` / `role` / `profile_name` / 权限 / 审批 / 预算 | `tool_runtime/context.py` |
 | ToolPolicy | 权限检查 + 风险审批的判定者 | `tool_runtime/policy.py` |
-| ToolRuntime | 唯一执行入口，固定 12 步，永不向上抛业务异常 | `tool_runtime/runtime.py` |
+| ToolRuntime | 唯一执行入口，固定 12 步 + 4.5 TTL 兜底，永不向上抛业务异常 | `tool_runtime/runtime.py` |
 | ToolResultMessage | 统一结果：成功给 `data`，失败给结构化 `error`，始终带 `tool_call_id` | `tool_runtime/models.py` |
 | AgentLoop | 编排器：每轮用「能力面 + ctx」重建快照 → 问模型 → 执行工具 → 回喂 | `agent/loop.py` |
+| MCPHost | MCP 宿主：连接 server、`tools/list` 发现、过滤映射、注册进 Registry、TTL 刷新（overlay / 版本治理 / 刷新协调委托 `ToolCatalog`） | `mcp_source/host.py` |
+| ToolCatalog | 能力面与来源 overlay 的单一所有者：合并能力面、版本治理、刷新协调与关闭 | `tool_runtime/catalog.py` |
+| ToolRefresher | `AgentLoop` 的可选快照前刷新钩子协议（`ensure_fresh()`），由 `ToolCatalog` 或 `MCPHost` 实现 | `tool_runtime/sources.py` |
 | LLMClient | 模型客户端协议，真实实现是 DeepSeek，离线实现是 Fake | `llm/base.py`、`deepseek.py`、`fake.py` |
 
 ---
@@ -97,6 +101,8 @@ flowchart TD
   → 编排器(profile) → 上下文(user / tenant / role / profile)
 ```
 
+> 以上是当前 `main.py` 的装配顺序（已装配 `ToolCatalog` 管理基础能力面与来源 overlay，但**尚未接入 MCP 配置与 Host**）。M2 会在「注册全部版本」与「装配校验」之间插入：`load_mcp_config` → `MCPHost.start()`（发现并注册 MCP 工具）→ `MCPHost(..., catalog=catalog)` 写入 overlay → `catalog.add_refresher(host)` → `catalog.profiles()` 合并能力面 → `AgentLoop(..., catalog=catalog)`，并让 REPL 与单次问答共享同一事件循环以保持连接存活。详见 [mcp-integration.md](mcp-integration.md)。
+
 三个"必须在启动期失败"的检查：
 
 - 能力面钉了一个**没注册的版本** → `validate_assembly()` 抛 `ValueError`（否则线上表现是"某角色莫名少个工具"）；
@@ -123,6 +129,7 @@ sequenceDiagram
     CLI->>CLI: 身份 = demo-tenant / ops → profile = ops
     CLI->>RG: 注册 4 个版本，并回放持久化的启停状态
     CLI->>AG: run(问题, ctx{tenant, role, profile, permissions})
+    Note over AG,RG: 若构造时传了 catalog 或 tool_refresher（如 ToolCatalog / MCPHost）<br/>每轮先 await ensure_fresh()，注入 catalog 时动态解析能力面再 build_snapshot
     AG->>RG: build_snapshot(profile=ops, ctx)
     RG-->>AG: snap-xxxx：db_query@1.0.0、ops_service_status@1.0.0、weather_get_weather@1.1.0
     AG->>LM: system + user + 3 个工具的说明书
@@ -158,9 +165,9 @@ assistant→ 北京当前 6°C……users 表 5 行……
 
 ---
 
-## 5. 图 3：单次工具调用的 12 步
+## 5. 图 3：单次工具调用的 13 步
 
-这是全项目唯一调用 `Handler.handle()` 的地方，顺序硬编码，任何一步失败都"就地返回"，绝不继续往下走。
+这是全项目唯一调用 `Handler.handle()` 的地方，顺序硬编码，任何一步失败都"就地返回"，绝不继续往下走。原有 12 步之上增加了 **4.5 步 TTL 兜底**（MCP 外部定义有效期到期时返回 `TOOL_EXPIRED`）。
 
 ```mermaid
 flowchart TD
@@ -173,9 +180,11 @@ flowchart TD
     S3 -- "否" --> E3["TOOL_DISABLED"]
     S3 -- "是" --> S4{"4 发布状态不是 RETIRED？"}
     S4 -- "否" --> E4["TOOL_RETIRED"]
-    S4 -- "是" --> S5{"5 快照一致？<br/>snapshot_id / 版本 / 签名"}
+    S4 -- "是" --> S4B{"4.5 TTL 未过期？<br/>MCP 外部定义有效期"}
+    S4B -- "否" --> E4B["TOOL_EXPIRED，retryable=true"]
+    S4B -- "是" --> S5{"5 快照一致？<br/>snapshot_id / 版本 / 签名"}
     S5 -- "否" --> E5["SCHEMA_MISMATCH"]
-    S5 -- "是" --> S6{"6 arguments_json 能通过<br/>该版本自己的 ArgsModel？"}
+    S5 -- "是" --> S6{"6 arguments_json 能通过<br/>该版本的参数契约？<br/>（本地 pydantic / MCP 外部 JSON Schema）"}
     S6 -- "否" --> E6["INVALID_ARGUMENTS"]
     S6 -- "是" --> S7{"7 权限够？<br/>执行期兜底"}
     S7 -- "否" --> E7["PERMISSION_DENIED"]
@@ -192,6 +201,7 @@ flowchart TD
     E2 --> F
     E3 --> F
     E4 --> F
+    E4B --> F
     E5 --> F
     E6 --> F
     E7 --> F
@@ -211,8 +221,9 @@ flowchart TD
 | 2 | 快照钉住的版本是否仍注册 | `TOOL_VERSION_UNAVAILABLE` | `version_binding` | `tool` |
 | 3 | 族级与版本级都启用 | `TOOL_DISABLED` | `enabled` | `tool`、`disabled_reason` |
 | 4 | 发布状态不是 `RETIRED` | `TOOL_RETIRED` | `release_status` | `tool`、`version` |
+| 4.5 | 定义未超过 TTL（MCP 外部工具） | `TOOL_EXPIRED`（`retryable=True`） | `ttl` | `tool` |
 | 5 | `snapshot_id` / 版本 / `signature_hash` 三项一致 | `SCHEMA_MISMATCH` | `snapshot_check` | `tool` |
-| 6 | JSON 可解析、是对象、通过该版本 `ArgsModel` | `INVALID_ARGUMENTS` | `validation` | `reason`、`errors[].path` |
+| 6 | JSON 可解析、是对象、通过该版本参数契约（本地 `ArgsModel` 或 MCP 外部 JSON Schema） | `INVALID_ARGUMENTS` | `validation` | `reason`、`errors[].path` |
 | 7 | `required_permissions ⊆ ctx.permissions`（含 `*` 与 `tool.*`） | `PERMISSION_DENIED` | `permission` | 只有 `tool` |
 | 8 | HIGH / CRITICAL 需审批 | `RISK_NOT_APPROVED` | `risk` | `tool`、`risk_level`、`approval_hint` |
 | 9 | 执行 Handler（超时 / 业务失败 / 崩溃） | `TIMEOUT` / `BUSINESS_ERROR` / `HANDLER_ERROR` | `handler` | 视情况，含 `retryable` |
@@ -254,7 +265,7 @@ flowchart TD
 | 13 | `_banner()` | 打印身份、可见工具白名单、权限、日志与状态文件 | `租户=demo-tenant \| 角色=ops \| 能力面=ops \| 用户=cli-user` |
 | 14 | `AgentLoop.run()` 第 1 轮 | `build_snapshot(profile=ops, ctx)` → 3 个工具 | `[轮次 1] 可用工具=['db_query', 'ops_service_status', 'weather_get_weather']` |
 | 15 | Fake LLM | 第 1 轮要查北京天气 | `[轮次 1] LLM 请求调用 1 个工具：` + `-> weather_get_weather (id=call_offline_weather) args=...` |
-| 16 | `ToolRuntime.execute()` | 0–5 步通过；钉住的是 `weather@1.1.0`（ops 能力面） | 无 |
+| 16 | `ToolRuntime.execute()` | 0–5 步通过（含 4.5 TTL 检查）；钉住的是 `weather@1.1.0`（ops 能力面） | 无 |
 | 17 | `ToolPolicy` + Handler | `tool.weather.read` 齐备、LOW 免审批 → 执行 | `[OK] weather_get_weather (…ms, risk=LOW, id=call_offline_weather)` |
 | 18 | `AgentLoop.run()` | 追加 `role=tool` 结果，进入第 2 轮（重建快照） | 无 |
 | 19 | Fake LLM | 第 2 轮要查 `users` 行数 | `-> db_query (id=call_offline_db) args=...` |
@@ -280,7 +291,7 @@ flowchart TD
 
 ---
 
-## 7. 四个容易误解的点
+## 7. 五个容易误解的点
 
 1. **权限不足时，工具不是"看得到、调不动"，而是根本看不到**
    快照构建期就按 `ctx.permissions` 做了裁剪（第 3 重），模型连工具声明都收不到，既不浪费 token，也不会反复试探一个必然失败的调用。执行期第 7 步仍保留权限检查——那是防"快照生成之后被撤权"的 TOCTOU 兜底。
@@ -293,6 +304,9 @@ flowchart TD
 
 4. **`--permissions` 是替换，不是追加**
    它直接顶掉 `.env` 的 `TOOL_PERMISSIONS`。想保留多个权限就显式写全，或干脆不传这个参数。
+
+5. **MCP 工具没有特殊通道，但多了一步“过期即不可见”**
+   `MCPHost` 只负责把远端工具注册进同一份 Registry（标注 `source` 和 `ttl_s`），调用仍由 `ToolRuntime.execute()` 驱动 `MCPToolHandler` → `client.call_tool`。TTL 到期后：新快照跳过该版本（`skipped["expired"]`），旧快照发起的调用得到 `TOOL_EXPIRED`（可重试）；`AgentLoop` 每轮快照前会先 `await ensure_fresh()`（若传入 `catalog` 或 `tool_refresher`，由 `ToolCatalog` 协调各来源刷新）尝试续期或更新，刷新失败则不续期、下轮再试。当前 `main.py` 尚未加载 MCP 配置，详见 [mcp-integration.md](mcp-integration.md)。
 
 ---
 
@@ -326,6 +340,8 @@ REPL 里更直观：
 > 注意区分两个“可见”：启动横幅里的 `可见工具` 只展示**能力面白名单**（宿主配置），
 > 真正发给模型的清单还要再经启停与权限裁剪。想知道这一轮下发的是什么，看 `/visible`
 > 或 `--trace` 打印的 `snapshot_id` 与工具列表。
+>
+> MCP 工具接入后，本节的 CLI 命令本身不变（`/tools` / `/visible` 会展示 MCP 工具及其来源、TTL 与过期状态）；配置、发现注册与刷新流程见 [mcp-integration.md](mcp-integration.md)。
 
 ---
 
@@ -347,6 +363,11 @@ REPL 里更直观：
 | 结果截断阈值 | `Settings.max_result_chars`（`MAX_RESULT_CHARS`）或 `ToolRuntime(max_result_chars=...)` |
 | 日志格式与打码规则 | `tool_runtime/logging_utils.py` |
 | 换模型供应商 | `llm/deepseek.py` + `app/config.py`（`DEEPSEEK_*`） |
+| MCP server 配置 / 发现注册 / TTL 刷新 | `mcp_source/config.py`、`host.py`、`naming.py`、`schema.py` |
+| 能力面 overlay / 能力面合并 / 版本治理 / 刷新协调 | `tool_runtime/catalog.py` 的 `ToolCatalog` |
+| MCP 工具 Handler（转发、错误映射、结果归一化） | `mcp_source/handler.py` |
+| 离线 MCP 客户端（演示与测试） | `mcp_source/fake.py` |
+| 快照前刷新钩子与动态能力面解析 | `tool_runtime/sources.py` 的 `ToolRefresher`、`agent/loop.py` 的 `AgentLoop(tool_refresher=/catalog=...)` |
 | 离线演示脚本内容 | `llm/fake.py` 的 `build_offline_demo_script` |
 
 ---
@@ -359,6 +380,7 @@ REPL 里更直观：
 - **PowerShell 管道中文乱码**是控制台编码问题，不是程序缺陷：先执行 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` 即可。
 - **数据落在租户目录**：`data/tenants/<tenant_id>/demo.db`，删除后下次启动会自动重建并灌种子数据。
 - **运维状态落在** `data/tool_state.json`（`TOOL_STATE_FILE`）：删掉它就等于把所有停用 / 退役操作"恢复出厂"。
+- **MCP 尚未接入 CLI**：`mcp_source` 的 Host / 发现 / TTL 刷新与内核 `ToolCatalog` 已实现并有完整测试（`main.py` 已装配 `ToolCatalog`），但 `main.py` 目前不读取 `mcp_config.json`（M2 才接入）；示例配置见 `mcp_config.example.json`。
 
 ---
 

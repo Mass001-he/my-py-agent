@@ -3,7 +3,8 @@
 职责（对应 MCP 三概念中的 Host / Client / Server）:
     - Host（本类）：按配置创建并持有一个 server 一条连接（Client），
       负责 initialize → tools/list 发现、白名单过滤、名称映射、schema 规范化与限制、
-      统一注册进 ToolRegistry（标注 source 与 ttl）、能力面 overlay 合并、TTL 刷新与关闭；
+      统一注册进 ToolRegistry（标注 source 与 ttl）、TTL 刷新与关闭；
+      能力面 overlay、版本治理与刷新协调委托给内核 ToolCatalog；
     - Client（MCPClientProtocol）：只负责单条连接的协议细节，可替换为真实 SDK 适配器；
     - Server（外部进程/HTTP 服务）：其工具清单、描述与 inputSchema 一律视为不可信输入。
 
@@ -11,12 +12,14 @@
     1. MCP 工具必须经 Registry → Snapshot → Runtime 执行，不存在旁路；
     2. 风险等级、权限、超时、TTL 全部由宿主配置决定，绝不采信 server 自报；
     3. include_tools 默认空 = 不暴露任何工具（默认拒绝）；
-    4. profile 注入走 overlay（不修改基础能力面定义），构建快照前由 ensure_fresh 刷新，
-       刷新时 schema 变化必须“新版本注册 + 旧版本退役”，由 on_schema_change 决定是否重钉版；
+    4. profile 注入走 ToolCatalog 的 overlay（不修改基础能力面定义），构建快照前由
+       ensure_fresh 刷新，刷新时 schema 变化必须“新版本注册 + 旧版本退役”，
+       由 on_schema_change 决定是否重钉版；
     5. 刷新失败不续期：工具保持过期状态（快照不可见），下轮再重试，不静默使用过期契约。
 
 注意:
     本模块按单事件循环使用，未加锁；确保 ensure_fresh 单飞（同一 server 同时只有一个刷新任务）。
+    本类结构化满足 tool_runtime.sources.ToolSourceProvider 契约。
 """
 
 from __future__ import annotations
@@ -24,12 +27,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any, Callable
 
-from tool_runtime.capability import CapabilityProfile
+from tool_runtime.catalog import ToolCatalog, ToolCatalogError
 from tool_runtime.errors import preview
 from tool_runtime.logging_utils import get_logger, log_event
-from tool_runtime.models import ToolDefinition, ToolReleaseStatus, ToolSource, ToolSourceKind
+from tool_runtime.models import ToolDefinition, ToolSource
 from tool_runtime.registry import ToolRegistry, build_external_definition
 
 from .config import MCPConfig, MCPServerConfig
@@ -40,14 +43,33 @@ from .schema import MCPSchemaError, normalize_input_schema, schema_signature, ve
 
 # 远端描述回喂模型的上限：防止恶意/超长描述挤占上下文
 MAX_DESCRIPTION_CHARS = 1000
-# 版本号冲突时的退避后缀上限（正常不会触发；防御 schema 指纹前缀碰撞）
-MAX_VERSION_ALLOCATION_ATTEMPTS = 100
+# MCP 来源类型标识（内核不枚举来源种类，由适配层自定义）
+MCP_SOURCE_KIND = "mcp"
 
 ClientFactory = Callable[[MCPServerConfig], MCPClientProtocol]
 
 
 class MCPHostError(RuntimeError):
-    """MCP 宿主级错误（启动失败、名称冲突、profile 合并失败等）。"""
+    """MCP 宿主级错误（启动失败、名称冲突、来源元数据不完整等）。"""
+
+
+def ensure_mcp_source(source: ToolSource) -> ToolSource:
+    """校验 MCP 来源元数据完整性（来源专属约束归属适配层，而非内核 Registry）。
+
+    参数:
+        source: 待校验的来源元数据。
+
+    返回:
+        原对象（便于在构造定义时链式使用）。
+
+    异常:
+        MCPHostError: kind 不是 mcp，或缺少 server_id / original_name。
+    """
+    if source.kind != MCP_SOURCE_KIND or not (source.server_id and source.original_name):
+        raise MCPHostError(
+            f"MCP 来源元数据不完整：kind={source.kind!r}，需要 kind='mcp' 且具备 server_id/original_name"
+        )
+    return source
 
 
 @dataclass(frozen=True)
@@ -81,6 +103,7 @@ class MCPHost:
         config: MCPConfig,
         client_factory: ClientFactory,
         logger: logging.Logger | None = None,
+        catalog: ToolCatalog | None = None,
     ) -> None:
         """注入依赖（全部构造注入，便于测试用 FakeMCPClient 替换真实传输）。
 
@@ -89,11 +112,14 @@ class MCPHost:
             config: MCP server 配置集合（已通过 load_mcp_config 校验）。
             client_factory: 按 server 配置创建 MCP 客户端的工厂函数。
             logger: 结构化日志 logger；None 时使用全局 tool_runtime logger。
+            catalog: 目录治理组件（overlay/版本治理/刷新协调）；None 时自建一个只含注册表的实例。
         """
         self.registry = registry
         self.config = config
         self.client_factory = client_factory
         self.logger = logger or get_logger()
+        # 生产装配由 main.py 注入共享 catalog；独立使用/测试时自建，保持旧构造签名可用
+        self.catalog = catalog if catalog is not None else ToolCatalog(registry=registry, logger=self.logger)
 
         # 已成功连接的 server：id -> client（生命周期由 Host 持有）
         self._clients: dict[str, MCPClientProtocol] = {}
@@ -101,8 +127,6 @@ class MCPHost:
         self._server_configs: dict[str, MCPServerConfig] = {}
         # 每个 server 当前生效的工具记录：server_id -> {映射名: 记录}
         self._tools: dict[str, dict[str, _ToolRecord]] = {}
-        # 能力面 overlay：profile 名 -> {映射名: 版本}；与基础能力面在 build_profiles 合并
-        self._overlays: dict[str, dict[str, str]] = {}
         # 单飞刷新任务：server_id -> asyncio.Task
         self._refresh_tasks: dict[str, asyncio.Task[None]] = {}
         # server 级 TTL 到期时刻（与 Registry 共用同一时钟），到期后 ensure_fresh 才刷新
@@ -307,7 +331,7 @@ class MCPHost:
         *,
         initial: bool,
     ) -> None:
-        """把一次 tools/list 结果增量应用到 Registry 与能力面 overlay。
+        """把一次 tools/list 结果增量应用到 Registry 与能力面 overlay（经由 ToolCatalog）。
 
         参数:
             cfg: 该 server 配置。
@@ -397,17 +421,21 @@ class MCPHost:
         for item in prepared:
             mapped = item.mapped_name
             existing_prev = previous.get(mapped)
+            # 来源元数据在适配层构造并校验（内核不枚举来源种类）
+            source = self._source_for(cfg, item)
             if (
                 existing_prev is not None
                 and existing_prev.signature == item.signature
-                and self._is_reusable_version(cfg, mapped, existing_prev.version, item.remote_name, item.signature)
+                and self.catalog.is_reusable_version(
+                    mapped, existing_prev.version, source=source, signature=item.signature
+                )
             ):
                 # 契约未变：仅续期 TTL，不新增版本、不改快照内容
                 self.registry.renew_ttl(mapped, existing_prev.version, cfg.ttl_s)
                 new_records[mapped] = existing_prev
                 continue
 
-            version = self._allocate_version(item, cfg)
+            version = self._allocate_version(item, source)
             if self.registry.has_version(mapped, version):
                 # 同源同签名版本已存在（幂等刷新 / 复用）：仅续期
                 self.registry.renew_ttl(mapped, version, cfg.ttl_s)
@@ -424,7 +452,7 @@ class MCPHost:
                 brand_new.append(mapped)
             elif existing_prev.version != version:
                 # schema 变化：旧版本退役（不再进入新快照），再按策略决定是否重新钉版
-                self.registry.retire(mapped, existing_prev.version, reason="mcp_schema_changed")
+                self.catalog.retire(mapped, existing_prev.version, reason="mcp_schema_changed")
                 self._handle_schema_change(cfg, mapped, old=existing_prev.version, new=version)
 
         # 新工具暴露策略：首次发现直接按 expose_to_profiles 注入；
@@ -433,7 +461,8 @@ class MCPHost:
             version = new_records[mapped].version
             if initial or cfg.auto_expose_new_tools:
                 for profile_name in cfg.expose_to_profiles:
-                    self._overlays.setdefault(profile_name, {})[mapped] = version
+                    # overlay 归 ToolCatalog 单一所有，Host 只发起钉版动作
+                    self.catalog.pin(profile_name, mapped, version)
                     log_event(
                         self.logger,
                         "mcp.tool_exposed",
@@ -455,18 +484,16 @@ class MCPHost:
         for mapped, old in previous.items():
             if mapped in new_records:
                 continue
-            self.registry.retire(mapped, old.version, reason="mcp_tool_removed")
-            for profile_name, pins in self._overlays.items():
-                if pins.get(mapped) == old.version:
-                    del pins[mapped]
-                    log_event(
-                        self.logger,
-                        "mcp.tool_unexposed",
-                        server_id=cfg.id,
-                        tool=mapped,
-                        version=old.version,
-                        profile=profile_name,
-                    )
+            self.catalog.retire(mapped, old.version, reason="mcp_tool_removed")
+            for profile_name in self.catalog.unpin(mapped, version=old.version):
+                log_event(
+                    self.logger,
+                    "mcp.tool_unexposed",
+                    server_id=cfg.id,
+                    tool=mapped,
+                    version=old.version,
+                    profile=profile_name,
+                )
             log_event(
                 self.logger,
                 "mcp.tool_removed",
@@ -477,6 +504,28 @@ class MCPHost:
             )
 
         self._tools[cfg.id] = new_records
+
+    def _source_for(self, cfg: MCPServerConfig, item: _PreparedTool) -> ToolSource:
+        """构造并校验某个 MCP 工具的来源元数据。
+
+        参数:
+            cfg: 所属 server 配置。
+            item: 待落地的工具（提供远端工具原名）。
+
+        返回:
+            通过校验的 ToolSource。
+
+        异常:
+            MCPHostError: 来源元数据不完整（见 ensure_mcp_source）。
+        """
+        return ensure_mcp_source(
+            ToolSource(
+                kind=MCP_SOURCE_KIND,
+                server_id=cfg.id,
+                original_name=item.remote_name,
+                transport=cfg.transport,
+            )
+        )
 
     def _check_name_conflict(self, cfg: MCPServerConfig, mapped: str, remote_name: str) -> None:
         """检查映射后的工具名是否已被其它来源占用。
@@ -499,30 +548,12 @@ class MCPHost:
                     f" 已被 {definition.source.label}:{definition.source.original_name or '-'}@{version} 占用"
                 )
 
-    def _is_reusable_version(
-        self,
-        cfg: MCPServerConfig,
-        mapped: str,
-        version: str,
-        remote_name: str,
-        signature: str,
-    ) -> bool:
-        """判断 (name, version) 是否可视为“同源同签名且仍可用”的既有版本。"""
-        definition = self.registry.get(mapped, version)
-        if definition is None:
-            return False
-        if not _same_source(definition, cfg.id, remote_name):
-            return False
-        if definition.signature() != signature:
-            return False
-        return self.registry.release_status(mapped, version) is not ToolReleaseStatus.RETIRED
-
-    def _allocate_version(self, item: _PreparedTool, cfg: MCPServerConfig) -> str:
-        """为工具分配版本号：优先用 schema 指纹派生的确定性版本，冲突时追加退避后缀。
+    def _allocate_version(self, item: _PreparedTool, source: ToolSource) -> str:
+        """为工具分配版本号：委托内核 ToolCatalog 的通用版本治理。
 
         参数:
             item: 待落地的工具（已含 signature）。
-            cfg: 所属 server 配置。
+            source: 该工具的来源元数据（用于判断同源同签名复用）。
 
         返回:
             可用且未退役可复用的版本号；若同源同签名版本已存在但已退役，则分配新版本。
@@ -531,16 +562,16 @@ class MCPHost:
             MCPHostError: 多次退避后仍无法分配（几乎不可能，属防御）。
         """
         base = version_from_signature(item.parameters)
-        candidate = base
-        for attempt in range(MAX_VERSION_ALLOCATION_ATTEMPTS):
-            if not self.registry.has_version(item.mapped_name, candidate):
-                return candidate
-            if self._is_reusable_version(cfg, item.mapped_name, candidate, item.remote_name, item.signature):
-                return candidate
-            candidate = f"{base}-{attempt + 1}"
-        raise MCPHostError(
-            f"MCP 工具 {item.mapped_name} 无法分配版本号（base={base}，尝试 {MAX_VERSION_ALLOCATION_ATTEMPTS} 次）"
-        )
+        try:
+            return self.catalog.allocate_version(
+                item.mapped_name,
+                base,
+                source=source,
+                signature=item.signature,
+            )
+        except ToolCatalogError as exc:
+            # 保持 Host 层异常语义：目录治理失败统一包装为 MCPHostError
+            raise MCPHostError(f"MCP 工具 {item.mapped_name} 无法分配版本号：{exc}") from exc
 
     def _register_tool(
         self,
@@ -566,12 +597,7 @@ class MCPHost:
             description=item.description,
             parameters=item.parameters,
             risk_level=cfg.default_risk,
-            source=ToolSource(
-                kind=ToolSourceKind.MCP,
-                server_id=cfg.id,
-                original_name=item.remote_name,
-                transport=cfg.transport,
-            ),
+            source=self._source_for(cfg, item),
             ttl_s=cfg.ttl_s,
             required_permissions=cfg.resolved_permissions(),
             timeout_s=cfg.timeout_s,
@@ -596,21 +622,22 @@ class MCPHost:
     def _handle_schema_change(self, cfg: MCPServerConfig, mapped: str, *, old: str, new: str) -> None:
         """schema 变化后的钉版策略：repin 更新 overlay 钉到新版本；freeze 保持旧钉版并告警。"""
         if cfg.on_schema_change == "repin":
-            for profile_name, pins in self._overlays.items():
-                if pins.get(mapped) == old:
-                    pins[mapped] = new
-                    log_event(
-                        self.logger,
-                        "mcp.tool_repinned",
-                        level=logging.WARNING,
-                        server_id=cfg.id,
-                        tool=mapped,
-                        profile=profile_name,
-                        old_version=old,
-                        new_version=new,
-                    )
+            # overlay 变更委托 ToolCatalog，返回受影响的能力面名
+            for profile_name in self.catalog.repin(mapped, old, new):
+                log_event(
+                    self.logger,
+                    "mcp.tool_repinned",
+                    level=logging.WARNING,
+                    server_id=cfg.id,
+                    tool=mapped,
+                    profile=profile_name,
+                    old_version=old,
+                    new_version=new,
+                )
             return
-        frozen_profiles = sorted(p for p, pins in self._overlays.items() if pins.get(mapped) == old)
+        # freeze：仅读取当前 overlay 快照用于告警，不改钉版
+        overlays = self.catalog.overlays
+        frozen_profiles = sorted(p for p, pins in overlays.items() if pins.get(mapped) == old)
         log_event(
             self.logger,
             "mcp.tool_frozen",
@@ -622,47 +649,12 @@ class MCPHost:
             profiles=frozen_profiles,
         )
 
-    # ------------------------------------------------------------------ 能力面合并
-    def profile_overlays(self) -> dict[str, dict[str, str]]:
-        """返回当前能力面 overlay 的深拷贝（profile -> {映射工具名: 版本}），供排查与测试。"""
-        return {profile: dict(pins) for profile, pins in self._overlays.items()}
-
-    def build_profiles(self, base_profiles: Mapping[str, CapabilityProfile]) -> dict[str, CapabilityProfile]:
-        """把 MCP 工具 overlay 合并进基础能力面，返回新的能力面目录（不修改入参）。
-
-        参数:
-            base_profiles: 基础能力面映射（如 tools.DEFAULT_PROFILES）。
-
-        返回:
-            新的 dict[str, CapabilityProfile]：基础能力面 + overlay 注入的工具钉版。
-
-        异常:
-            MCPHostError: overlay 指向不存在的基础能力面，或与基础定义钉版冲突。
-        """
-        unknown = sorted(set(self._overlays) - set(base_profiles))
-        if unknown:
-            raise MCPHostError(f"MCP expose_to_profiles 指向不存在的能力面：{', '.join(unknown)}")
-
-        merged: dict[str, CapabilityProfile] = {}
-        for name, profile in base_profiles.items():
-            pins = dict(profile.tools)
-            for tool_name, version in self._overlays.get(name, {}).items():
-                existing = pins.get(tool_name)
-                if existing is not None and existing != version:
-                    raise MCPHostError(
-                        f"能力面 {name} 的工具 {tool_name} 同时被基础定义（{existing}）"
-                        f"与 MCP 注入（{version}）钉版，出现冲突"
-                    )
-                pins[tool_name] = version
-            merged[name] = CapabilityProfile(name=profile.name, tools=pins)
-        return merged
-
 
 def _same_source(definition: ToolDefinition, server_id: str, remote_name: str) -> bool:
     """判断注册表里的定义是否来自同一个 MCP server 的同一个远端工具。"""
     source = definition.source
     return (
-        source.kind is ToolSourceKind.MCP
+        source.kind == MCP_SOURCE_KIND
         and source.server_id == server_id
         and source.original_name == remote_name
     )

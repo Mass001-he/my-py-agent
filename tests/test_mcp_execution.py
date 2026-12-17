@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from mcp_runtime import (
+from mcp_source import (
     FakeMCPClient,
     MCPCallResult,
     MCPConfig,
@@ -16,6 +16,7 @@ from mcp_runtime import (
     version_from_signature,
 )
 from tool_runtime.capability import CapabilityProfile
+from tool_runtime.catalog import ToolCatalog
 from tool_runtime.errors import ToolErrorCode
 from tool_runtime.models import RiskLevel, ToolCall
 from tool_runtime.registry import ToolRegistry
@@ -38,9 +39,11 @@ def _setup(*, server_overrides: dict | None = None, call_impl=None):
     registry = ToolRegistry(clock=clock)
     client = FakeMCPClient("demo", [tool_info("echo")], call_impl=call_impl)
     cfg = server_config(**(server_overrides or {}))
-    host = MCPHost(registry, MCPConfig(servers=(cfg,)), lambda _cfg: client)
+    # 注入带基础能力面的 catalog：能力面由 catalog 统一合并与解析
+    catalog = ToolCatalog(registry=registry, base_profiles={"ops": CapabilityProfile(name="ops", tools={})})
+    host = MCPHost(registry, MCPConfig(servers=(cfg,)), lambda _cfg: client, catalog=catalog)
     run(host.start())
-    profile = host.build_profiles({"ops": CapabilityProfile(name="ops", tools={})})["ops"]
+    profile = catalog.profile("ops")
     return registry, client, host, profile
 
 

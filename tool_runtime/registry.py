@@ -36,7 +36,6 @@ from .models import (
     ToolSchema,
     ToolSnapshot,
     ToolSource,
-    ToolSourceKind,
     canonical_json,
     utc_now_iso,
 )
@@ -152,15 +151,15 @@ def build_external_definition(
     version: str = "1",
     tags: Iterable[str] = (),
 ) -> ToolDefinition:
-    """远端工具（MCP）定义工厂：schema 来自外部 JSON Schema，不由 pydantic 派生。
+    """外部来源工具（如 MCP）定义工厂：schema 来自外部 JSON Schema，不由 pydantic 派生。
 
     参数:
-        handler: 远端工具的实现代理（负责转发调用），必须暴露与 name 一致的 ``name``。
+        handler: 外部工具的实现代理（负责转发调用），必须暴露与 name 一致的 ``name``。
         name: 映射后的合法工具名（符合 TOOL_NAME_PATTERN）。
         description: 面向模型的说明（非空）。
         parameters: 已规范化的 JSON Schema（顶层必须是 object）。
-        risk_level: 风险等级（由 Host 配置决定，绝不采信远端自报）。
-        source: 来源元数据（必须标明 MCP server 与原始工具名）。
+        risk_level: 风险等级（由宿主配置决定，绝不采信远端自报）。
+        source: 来源元数据（标明来源类型与定位信息，如 server 与原始工具名）。
         ttl_s: 定义有效期（秒），必须为正数。
         required_permissions: 调用所需权限集合。
         timeout_s: 单次执行超时秒数。
@@ -272,7 +271,7 @@ class ToolRegistry:
             permissions=sorted(definition.required_permissions),
             timeout_s=definition.timeout_s,
             release_status=entry.release_status.value,
-            source_kind=definition.source.kind.value,
+            source_kind=definition.source.kind,
             server_id=definition.source.server_id or None,
             ttl_s=definition.ttl_s,
         )
@@ -320,9 +319,14 @@ class ToolRegistry:
             2. 版本号匹配 VERSION_PATTERN 且非空。
             3. handler.name 与 schema.name 完全一致，防止"名字与实现"错配。
             4. parameters.type 必须为 object。
-            5. additionalProperties 必须为 false。
+            5. additionalProperties 必须为 false（仅 pydantic 工具）。
             6. timeout_s 为正数。
             7. description 非空。
+            8. ttl_s 为正数或 None。
+
+        说明:
+            内核只做来源无关的通用校验；来源专属约束（如外部来源必须带齐定位信息）
+            由各自的适配层在注册前保证。
         """
         name = definition.name
         # 1) 名字合法性：提前失败，避免真实请求时才被 API 拒绝
@@ -343,7 +347,7 @@ class ToolRegistry:
             if params.get("additionalProperties") is not False:
                 raise ValueError(f"{name} 的 parameters.additionalProperties 必须为 false")
         else:
-            # 外部 JSON Schema（MCP）：不篡改其 additionalProperties 语义，但要求 schema 本身合法
+            # 外部 JSON Schema：不篡改其 additionalProperties 语义，但要求 schema 本身合法
             check_external_schema(params)
         # 6) 超时必须为正，否则 asyncio.wait_for 会立刻判超时
         if definition.timeout_s is None or definition.timeout_s <= 0:
@@ -354,9 +358,6 @@ class ToolRegistry:
         # 8) TTL 若声明则必须为正数（None 表示永不过期）
         if definition.ttl_s is not None and definition.ttl_s <= 0:
             raise ValueError(f"{name} 的 ttl_s 必须为正数或 None")
-        # 9) MCP 来源必须带齐 server_id 与原始工具名，否则无法归因也无法调用远端
-        if definition.source.kind is ToolSourceKind.MCP and not (definition.source.server_id and definition.source.original_name):
-            raise ValueError(f"{name} 标为 mcp 来源，但缺少 server_id/original_name")
 
     # ---------- 启停（两级：族 / 版本） ----------
     def disable(self, name: str, version: str | None = None, reason: str = "manual") -> None:

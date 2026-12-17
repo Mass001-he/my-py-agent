@@ -1,9 +1,9 @@
 # 工具生命周期的三个阶段：注册 → 发现 → 执行
 
-本文按代码实际调用顺序，拆开讲清一个工具版本从"被写出来"到"被执行完"的全过程，并说明**多版本**与**多租户**分别落在哪一阶段。
+本文按代码实际调用顺序，拆开讲清一个工具版本从"被写出来"到"被执行完"的全过程，并说明**多版本**、**多租户**与**有效期（TTL，MCP 外部工具）**分别落在哪一阶段。
 
-- 配套阅读：[execution-flow.md](execution-flow.md)（一条完整命令的端到端流程图）
-- 涉及目录：`tools/`（工具实现与装配）、`tool_runtime/`（契约、能力面、注册表、策略、运行时）、`agent/loop.py`（每轮编排）
+- 配套阅读：[execution-flow.md](execution-flow.md)（一条完整命令的端到端流程图）、[mcp-integration.md](mcp-integration.md)（MCP 接入：Host / Client / Server）
+- 涉及目录：`tools/`（工具实现与装配）、`tool_runtime/`（契约、能力面、注册表、策略、运行时、`ToolCatalog` 与来源协议）、`mcp_source/`（MCP 接入层）、`agent/loop.py`（每轮编排）
 - 图中 Mermaid 可直接在 GitHub / VS Code Markdown 预览渲染
 
 ---
@@ -25,8 +25,8 @@
 
 | 阶段 | 一句话定义 | 触发时机 | 输入 | 输出 | 失败后果 |
 |---|---|---|---|---|---|
-| 注册 | 把 Handler 包装成不可变契约，按 `(name, version)` 登记进内存名册 | 进程启动时一次（`build_state`） | Handler 类 + 风险/权限/超时/版本声明 | `ToolDefinition` 存进 `ToolRegistry._registered_tools` | `ValueError`，进程起不来（问题在开发者侧） |
-| 发现 | 把"内部名册"裁剪成"模型可见视图"，并留下可复核的凭据 | 每次调用 LLM 前（每轮一次） | `CapabilityProfile` + `ToolContext` + 注册表当前状态 | `ToolSnapshot`（含 `snapshot_id`）+ `tools` 数组 | 不会失败；被裁掉的工具只是不出现 |
+| 注册 | 把 Handler（或外部 MCP 工具定义）包装成不可变契约，按 `(name, version)` 登记进内存名册 | 进程启动时一次（`build_state`）；MCP 工具在 Host 启动/刷新时注册 | Handler 类 + 风险/权限/超时/版本声明；或 MCP `tools/list` 工具定义（经 Host 规范化） | `ToolDefinition` 存进 `ToolRegistry._registered_tools` | `ValueError`，进程起不来（问题在开发者侧）；MCP 启动失败抛 `MCPHostError` |
+| 发现 | 把"内部名册"裁剪成"模型可见视图"，并留下可复核的凭据 | 每次调用 LLM 前（每轮一次；有 `catalog` / `tool_refresher` 时先刷新） | `CapabilityProfile` + `ToolContext` + 注册表当前状态 | `ToolSnapshot`（含 `snapshot_id`）+ `tools` 数组 | 不会失败；被裁掉的工具只是不出现 |
 | 执行 | 把模型的一次 `tool_call` 变成结构化结果 | 模型返回 `tool_calls` 后 | `ToolCall` + `ToolContext` + `ToolSnapshot` | `ToolResultMessage` | 收敛成结构化错误码，绝不抛异常 |
 
 三者的关系是**单向依赖**：
@@ -45,6 +45,7 @@
 |---|---|---|---|
 | 多版本 | 注册键 `(name, version)` + 能力面钉版 | 这一轮**用哪个实现** | 注册登记、发现选定、执行复核 |
 | 多租户 | `ToolContext.tenant_id` | 这是**谁的数据** | 发现（进指纹）、执行（Handler 解析库文件） |
+| 有效期（TTL） | `ToolDefinition.ttl_s` + `RegisteredTool.expires_at` | 这份契约**现在还有效吗** | 发现（过期版本跳过）、执行（第 4.5 步 `TOOL_EXPIRED`） |
 
 ---
 
@@ -53,21 +54,24 @@
 ```mermaid
 flowchart LR
     subgraph S1["阶段一 注册：一次性固化契约"]
-        A1["Handler 类<br/>name + ArgsModel + handle"] --> A2["build_definition<br/>反射 pydantic 生成 schema"]
-        A2 --> A3["ToolRegistry.register<br/>七项校验 + 版本查重"]
-        A3 --> A4["_registered_tools[name@version]<br/>ToolDefinition + enabled + release_status"]
+        A1["本地 Handler 类<br/>name + ArgsModel + handle"] --> A2["build_definition<br/>反射 pydantic 生成 schema"]
+        A2 --> A3["ToolRegistry.register<br/>八项校验 + 版本查重"]
+        A5["MCPHost.start / ensure_fresh<br/>tools/list → 过滤、名称映射、schema 规范化"] --> A6["build_external_definition<br/>schema_mode=JSON_SCHEMA + source + ttl_s"]
+        A6 --> A3
+        A3 --> A4["_registered_tools[name@version]<br/>ToolDefinition + enabled + release_status + expires_at"]
         A0["ToolStateStore<br/>data/tool_state.json"] --> A4
     end
     subgraph S2["阶段二 发现：每轮生成公开视图"]
-        B0["CapabilityProfile<br/>工具名 → 钉住版本"] --> B1["build_snapshot<br/>能力面 ∧ 启停 ∧ 权限"]
+        B6["ToolCatalog.merge_profiles<br/>合并来源 overlay"] --> B0["CapabilityProfile<br/>工具名 → 钉住版本"]
+        B0 --> B1["build_snapshot<br/>能力面 ∧ 启停 ∧ TTL ∧ 权限"]
         B2["ToolContext<br/>tenant_id / role / permissions"] --> B1
         B1 --> B3["ToolEntry<br/>name + version + signature_hash"]
         B3 --> B4["snapshot_id<br/>snap 加 12 位哈希"]
         B4 --> B5["public_tools<br/>发给 LLM 的 function 声明"]
     end
-    subgraph S3["阶段三 执行：12 步流水线"]
-        C1["ToolCall<br/>tool_call_id + name + arguments_json"] --> C2["0-5 步<br/>绑定、钉版、启停、退役、快照一致"]
-        C2 --> C3["6-8 步<br/>参数、权限、风险"]
+    subgraph S3["阶段三 执行：12 步 + 4.5 TTL 流水线"]
+        C1["ToolCall<br/>tool_call_id + name + arguments_json"] --> C2["0-5 步<br/>绑定、钉版、启停、退役、TTL、快照一致"]
+        C2 --> C3["6-8 步<br/>参数（pydantic / JSON Schema）、权限、风险"]
         C3 --> C4["9 步<br/>带超时执行 Handler"]
         C4 --> C5["10-11 步<br/>归一化、截断、落日志"]
     end
@@ -85,14 +89,16 @@ flowchart LR
 ```mermaid
 flowchart TD
     P0["main.build_state"] --> P1["ToolRegistry(logger, state_store)<br/>load_families + load_versions"]
-    P1 --> P2["build_definition<br/>handler + description + risk + permissions + timeout + version"]
+    P1 --> P2["本地路径：build_definition<br/>handler + description + risk + permissions + timeout + version"]
+    M0["MCP 路径：MCPHost.start / ensure_fresh<br/>tools/list → 过滤、名称映射、schema 规范化"] --> M1["build_external_definition<br/>description + schema + source + ttl_s + JSON_SCHEMA"]
+    M1 --> P8
     P2 --> P3{"handler 有 ArgsModel 吗"}
     P3 -- "没有" --> F1["ValueError：缺少 ArgsModel<br/>进程启动失败"]
     P3 -- "有" --> P4["版本号校验 VERSION_PATTERN"]
     P4 --> P5["schema_from_model<br/>名字正则 + extra=forbid 检查"]
     P5 --> P6["model_json_schema 后裁剪<br/>去掉 title、examples、$schema、$defs<br/>强制 type=object、additionalProperties=false"]
     P6 --> P7["组装 frozen ToolDefinition<br/>permissions 转 frozenset，tags 转 tuple"]
-    P7 --> P8["registry.register<br/>_validate 七项 + name@version 查重"]
+    P7 --> P8["registry.register<br/>_validate 八项 + name@version 查重"]
     P8 --> P9{"校验通过且该版本未注册？"}
     P9 -- "否" --> F3["ValueError：注册被拒<br/>定义不进入注册表"]
     P9 -- "是" --> P10["_registered_tools[name, version] = RegisteredTool<br/>并回放持久化的 enabled / status"]
@@ -119,7 +125,9 @@ flowchart TD
 | 9 | `main.py::build_state` | `validate_assembly()` 校验"能力面引用的版本存在且未退役""租户引用的能力面存在" | 配置写错要炸在启动期；运行期表现只会是"某角色莫名少个工具" |
 | 10 | `main.py::_apply_disable` | 合并 `TOOL_DISABLE` 与 `--disable-tool`，逐个 `disable(...)`；找不到则打印 `[warn]` | 停用是"运行期状态"，与"定义"分离，才能随时启用回来 |
 
-### 3.3 注册期的七项契约校验（`ToolRegistry._validate`）
+> **MCP 外部工具的注册路径**：MCP 工具不经过 `build_definition`（它没有 `ArgsModel`，schema 来自远端 `tools/list` 的 `inputSchema`），而是由 `MCPHost` 完成「白名单过滤 → 名称映射 → schema 规范化」后调用 `registry.build_external_definition(...)` 构造定义，再走同一个 `ToolRegistry.register()`。与本地工具相比多出三项元数据：`source`（`ToolSource`，`kind` 为自由字符串：本地 `local`、MCP 为 `mcp` 且带 `server_id` / `original_name`，其完整性由适配层 `mcp_source.ensure_mcp_source()` 保证）、`ttl_s`（有效期，到期后不进新快照）、`schema_mode`（`pydantic` / `json_schema`）。细节见 [mcp-integration.md](mcp-integration.md)。
+
+### 3.3 注册期的八项契约校验（`ToolRegistry._validate`）
 
 | # | 校验项 | 不通过时的错误 | 拦住的真实事故 |
 |---|---|---|---|
@@ -127,9 +135,12 @@ flowchart TD
 | 2 | 版本号匹配 `VERSION_PATTERN` | `ValueError: 版本号非法` | 版本进不了 `name@version` 键，状态持久化与日志归因全失效 |
 | 3 | `handler.name` 与 `schema.name` 完全一致 | `ValueError: handler.name 与 schema.name 不一致` | 名字与实现错配，日志与调用对不上号 |
 | 4 | `parameters.type == "object"` | `ValueError: parameters.type 必须是 object` | function calling 约定参数必须是对象 |
-| 5 | `parameters.additionalProperties is False` | `ValueError: additionalProperties 必须为 false` | 模型塞入未定义参数，执行期才炸 |
+| 5 | 本地 pydantic 工具：`parameters.additionalProperties is False`；外部 JSON Schema 工具（`schema_mode=JSON_SCHEMA`）：走 `check_external_schema` 校验 JSON Schema 合法（不强制 `additionalProperties`） | `ValueError: additionalProperties 必须为 false` / `ValueError: 外部 JSON Schema 非法` 等 | 模型塞入未定义参数，执行期才炸；远端恶意/畸形 schema |
 | 6 | `timeout_s` 为正数 | `ValueError: timeout_s 必须为正数` | 非正数会让 `asyncio.wait_for` 立刻判超时 |
 | 7 | `description` 非空（去掉空白后） | `ValueError: 缺少 description` | 模型无法判断何时调用该工具 |
+| 8 | `ttl_s` 为 `None`（永不过期）或正数 | `ValueError: ttl_s 必须为正数或 None` | 非正数会让工具一注册就过期 |
+
+> 第 5 项按 `schema_mode` 分派：本地 pydantic 工具仍强制 `additionalProperties=false`；外部工具保留远端 JSON Schema 语义（不篡改、不补 `additionalProperties`），只校验 schema 本身合法（体积 ≤ 64KB、深度 ≤ 32、属性数 ≤ 200、Draft 2020-12）。内核 `_validate` 只做来源无关的通用校验；来源专属约束（如 MCP 来源必须带 `server_id` / `original_name`）由适配层 `mcp_source.ensure_mcp_source()` 在注册前保证。
 
 ### 3.4 三个维度不能互相冒充
 
@@ -158,6 +169,10 @@ flowchart TD
   "disabled_reason": "",
   "release_status": "active",
   "tags": ["demo", "read", "sql"],
+  "source": {"kind": "local"},
+  "ttl_s": null,
+  "expired": false,
+  "schema_mode": "pydantic",
   "schema": {
     "additionalProperties": false,
     "properties": {
@@ -172,6 +187,8 @@ flowchart TD
 ```
 
 > `describe()` 是给 CLI `/tools` 用的展示视图，**不含 handler**，所以可以安全打印。`enabled` 与 `family_enabled` 分两列，是因为"族级停用"必须能压过"版本级启用"。
+>
+> MCP 工具的 `describe()` 中 `source` 为 `{"kind": "mcp", "server_id": "demo", "original_name": "echo", "transport": "stdio"}`，`schema_mode` 为 `"json_schema"`，`ttl_s` 为正数，`expired` 随 `registry.now()` 动态计算；这些字段仅内部可见，不进入 `public_tools()`。
 
 ---
 
@@ -183,7 +200,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    D0["AgentLoop.run 第 N 轮"] --> D1["registry.build_snapshot(profile, ctx)"]
+    D0["AgentLoop.run 第 N 轮"] --> D0B["若配置了 catalog / tool_refresher：<br/>await ensure_fresh() 刷新来源 TTL"]
+    D0B --> D1["registry.build_snapshot(profile, ctx)"]
     D1 --> D2["按 profile.tool_names 排序遍历<br/>注意：不再遍历全量注册表"]
     D2 --> D3{"族级启停允许吗"}
     D3 -- "否" --> X1["跳过：family_disabled"]
@@ -191,7 +209,9 @@ flowchart TD
     D4 -- "否" --> X2["跳过：missing_version<br/>配置错版本不炸整轮"]
     D4 -- "是" --> D5{"版本启用且未退役？"}
     D5 -- "否" --> X3["跳过：version_disabled / retired"]
-    D5 -- "是" --> D6{"ctx 权限覆盖 required_permissions 吗"}
+    D5 -- "是" --> D5B{"未超过 TTL？<br/>MCP 外部定义有效期"}
+    D5B -- "否" --> X3B["跳过：expired<br/>等待 Host 刷新续期"]
+    D5B -- "是" --> D6{"ctx 权限覆盖 required_permissions 吗"}
     D6 -- "否" --> X4["跳过：missing_permission<br/>写 snapshot.tool_hidden 日志"]
     D6 -- "是" --> D7["生成 ToolEntry<br/>name + version + description<br/>parameters 深拷贝成纯 JSON<br/>risk_level + signature_hash"]
     D7 --> D8["snapshot_id = sha256(tenant, profile, tools[name, version, signature, risk]) 前 12 位"]
@@ -208,9 +228,9 @@ flowchart TD
 
 | 步 | 代码位置 | 动作 | 细节 |
 |---|---|---|---|
-| 1 | `agent/loop.py::AgentLoop.run` | 每轮开头重建快照 | 不缓存，保证上一轮的 `/disable`、`/retire`、`/profile` 能立刻生效 |
+| 1 | `agent/loop.py::AgentLoop.run` | 每轮开头（可选）`await tool_refresher.ensure_fresh()`（注入 `catalog` 时由其协调各来源），再动态解析能力面并重建快照 | 不缓存，保证上一轮的 `/disable`、`/retire`、`/profile` 能立刻生效；注入 `catalog` 时 `repin` 在下一轮立即可见 |
 | 2 | `ToolRegistry.build_snapshot` | 以 `profile.tool_names()` 为遍历起点 | 能力面是**白名单**：遍历注册表再过滤会让"漏配"变成"默认可见" |
-| 3 | 同上 | 三重裁剪：族级启停 → 版本存在/启用/未退役 → 权限 | 被裁掉的工具分别进入 `family_disabled` / `missing_version` / `version_disabled` / `retired` / `missing_permission` 桶，随日志落盘 |
+| 3 | 同上 | 三重裁剪：族级启停 → 版本存在/启用/未退役/未过期 → 权限 | 被裁掉的工具分别进入 `family_disabled` / `missing_version` / `version_disabled` / `retired` / `expired` / `missing_permission` 桶，随日志落盘 |
 | 4 | 同上 | 生成 `ToolEntry` | `parameters` 做 `jsonable(dict(...))` 深拷贝，快照与注册表不共享可变对象 |
 | 5 | 同上 | 记录 `signature_hash = sha256(canonical(parameters))` | 只覆盖参数契约；描述文案变化不影响签名 |
 | 6 | 同上 | 算 `snapshot_id` | 材料是 `(tenant, profile, [(name, version, signature, risk)])`，**与时间无关** → 同内容必同 id |
@@ -233,11 +253,12 @@ pinned       = {"db_query": "1.0.0", "ops_service_status": "1.0.0", "weather_get
 
 | 字段 | 模型可见 | 说明 |
 |---|---|---|
-| `name` / `description` / `parameters` | 是 | 全部来自 `ArgsModel` 反射 |
+| `name` / `description` / `parameters` | 是 | 本地工具来自 `ArgsModel` 反射；MCP 工具来自 Host 规范化后的远端 `inputSchema` |
 | `handler` | **否** | 实现细节永不出 L1 边界 |
 | `version` | **否** | 版本是宿主决定项，模型只看到"这个名字的工具"，拿不到"还有哪些版本" |
 | `risk_level` | 否（只参与计算 `snapshot_id`） | 模型不需要知道风险分级 |
 | `required_permissions` / `timeout_s` / `tags` | **否** | 属于宿主策略，暴露反而诱导模型"绕过" |
+| `source` / `ttl_s` / `schema_mode` | **否** | 来源、有效期、校验模式只进 `describe()` 与日志，不影响模型可见声明 |
 | 能力面外的工具 | **否** | 连名字都不会出现，因此无法被探测 |
 
 ### 4.4 复核：执行期的一致性检测
@@ -250,7 +271,7 @@ pinned       = {"db_query": "1.0.0", "ops_service_status": "1.0.0", "weather_get
 | 第二层 | 快照中是否存在该工具 | 本轮根本没开放它（防御伪造空快照） | `TOOL_NOT_AVAILABLE` | `available_tools` |
 | 第三层 | `entry.version` vs `definition.version`，以及 `entry.signature_hash` vs `definition.signature()` | 只有这个工具被替换了版本或参数契约热更新 | `SCHEMA_MISMATCH` | `snapshot_version` / `current_version` / `snapshot_id` |
 
-`_check_snapshot` 只处理"漂移"。"未注册 / 已停用 / 已退役"在它之前就有专门错误码，混进来会让错误语义失真。
+`_check_snapshot` 只处理"漂移"。"未注册 / 已停用 / 已退役 / 已过期（`TOOL_EXPIRED`）"在它之前就有专门错误码，混进来会让错误语义失真。
 
 `snapshot` 参数是**必填**的：留一个 `None` 后门等于允许任何调用方绕过能力面裁剪，那条路径上的"多租户/多版本"瞬间失效。
 
@@ -273,9 +294,11 @@ flowchart TD
     S3 -- "否" --> E3["TOOL_DISABLED<br/>details 给 disabled_reason"]
     S3 -- "是" --> S4{"4：发布状态不是 RETIRED？"}
     S4 -- "否" --> E4["TOOL_RETIRED"]
-    S4 -- "是" --> S5{"5：快照一致性通过？"}
+    S4 -- "是" --> S4B{"4.5：TTL 未过期？"}
+    S4B -- "否" --> E4B["TOOL_EXPIRED，retryable=true"]
+    S4B -- "是" --> S5{"5：快照一致性通过？"}
     S5 -- "否" --> E5["SCHEMA_MISMATCH 或 TOOL_NOT_AVAILABLE"]
-    S5 -- "是" --> S6{"6：arguments_json 合法且通过<br/>绑定版本自己的 ArgsModel？"}
+    S5 -- "是" --> S6{"6：arguments_json 合法且通过<br/>绑定版本的参数契约？<br/>（pydantic 或外部 JSON Schema）"}
     S6 -- "否" --> E6["INVALID_ARGUMENTS<br/>reason 区分 malformed_json<br/>arguments_not_object<br/>schema_validation_failed"]
     S6 -- "是" --> S7{"7：required_permissions 全在<br/>ctx.permissions 里？"}
     S7 -- "否" --> E7["PERMISSION_DENIED<br/>details 只有 tool"]
@@ -292,6 +315,7 @@ flowchart TD
     E2 --> F
     E3 --> F
     E4 --> F
+    E4B --> F
     E5 --> F
     E6 --> F
     E7 --> F
@@ -311,8 +335,9 @@ flowchart TD
 | 2 | `entry.version` + 注册表 | `registry.get(name, entry.version)` 是否取到定义 | `TOOL_VERSION_UNAVAILABLE` | `version_binding` |
 | 3 | `name` / `version` | `registry.is_enabled()`（族级与版本级同时为真） | `TOOL_DISABLED` | `enabled` |
 | 4 | 同上 | `registry.release_status()` 是否为 `RETIRED` | `TOOL_RETIRED` | `release_status` |
+| 4.5 | `name` / `entry.version` | `registry.is_expired(name, version)` 是否为真（仅 MCP 外部工具会过期；本地工具 `ttl_s=None` 永不过期） | `TOOL_EXPIRED`（可重试） | `ttl` |
 | 5 | `call.snapshot_id`、`snapshot`、`definition` | 快照 id / 版本 / 签名三项 | `SCHEMA_MISMATCH` / `TOOL_NOT_AVAILABLE` | `snapshot_check` |
-| 6 | `call.arguments_json` | JSON 可解析、是对象、`definition.handler.ArgsModel` 校验通过 | `INVALID_ARGUMENTS` | `validation` |
+| 6 | `call.arguments_json` | JSON 可解析、是对象；按 `schema_mode` 分派：`pydantic` 走绑定版本的 `ArgsModel`，`json_schema` 走外部 JSON Schema（`validate_external_arguments`） | `INVALID_ARGUMENTS` | `validation` |
 | 7 | `definition.required_permissions` | 含通配（`*` / `tool.*`）后是否被 `ctx.permissions` 覆盖 | `PERMISSION_DENIED` | `permission` |
 | 8 | `definition.risk_level` | LOW/MEDIUM 直通；HIGH/CRITICAL 需 `ctx.approvals` 或 `allow_high_risk` | `RISK_NOT_APPROVED` | `risk` |
 | 9 | 已校验的 `args` + `ctx` | 预算 `<= 0` 直接判超时；否则 `asyncio.wait_for(handler.handle(args, ctx), budget)` | `TIMEOUT` / `BUSINESS_ERROR` / `HANDLER_ERROR` | `handler` |
@@ -376,7 +401,7 @@ flowchart TD
 
 | 阶段 | 数据结构 | 含 handler | 含风险/权限/超时 | 含版本 | 可变性 | 谁能拿到 |
 |---|---|---|---|---|---|---|
-| 注册 | `ToolDefinition` | 是 | 是 | 是 | `frozen=True`（启停/发布状态另存在 `RegisteredTool`） | 仅 `ToolRegistry` 内部 |
+| 注册 | `ToolDefinition` | 是（外部工具为 `MCPToolHandler`，`ArgsModel=None`） | 是 | 是 | `frozen=True`（启停/发布状态/过期时间另存在 `RegisteredTool`） | 仅 `ToolRegistry` 内部 |
 | 发现 | `ToolEntry` / `ToolSnapshot` | **否** | 只有 `risk_level`（参与算 id） | 是（钉住的版本） | `frozen=True` | 编排器；模型只拿到 `public_tools()` |
 | 执行 | `ToolCall` / `ToolResultMessage` | 否 | `risk_level` 回填到结果 | 结果对象不暴露版本，日志里有 | `frozen=True` | 编排器、CLI |
 
@@ -389,6 +414,9 @@ ToolDefinition
  ├─ risk_level: LOW                         ← 进入快照，但不发给模型
  ├─ required_permissions: {tool.weather.read} ← 只留在注册表与策略判定里
  ├─ timeout_s: 3.0 / version: 1.1.0 / tags
+ ├─ source: ToolSource(kind=local / mcp) ← 只进 describe() 与日志，不下发模型
+ ├─ ttl_s: None（本地）/ 300.0（MCP）      ← 快照期判定是否过期；RegisteredTool.expires_at 存计算后的到期时刻
+ ├─ schema_mode: pydantic | json_schema   ← 决定第 6 步参数校验走哪条路径
  └─ （可变的 enabled / disabled_reason / release_status 在 RegisteredTool 上）
 
 ToolEntry（快照项）
@@ -436,6 +464,12 @@ public_tools()（发给模型的唯一出口）
 **Q8：`--disable-tool db_query` 之后模型还能调吗？**
 不能。快照里直接没有它，模型只能得到 `TOOL_NOT_AVAILABLE`（而不是 `TOOL_DISABLED`）——因为对模型来说，"被运维关掉"和"从不存在"应该无法区分。`TOOL_DISABLED` 留给"快照之后才被停用"这个真实竞态。
 
+**Q9：TTL 是什么？`TOOL_EXPIRED` 什么时候返回？**
+`ttl_s` 是工具定义的"保质期"，当前只有 MCP 外部工具非空（本地工具默认 `None` 永不过期）。注册/续期时 `RegisteredTool.expires_at = now() + ttl_s`（时钟由 `registry.now()` 注入，默认 `time.monotonic`）。到期后 `build_snapshot()` 直接跳过该版本（`skipped["expired"]`）；如果模型拿着更早的快照来调用它，Runtime 第 4.5 步返回 `TOOL_EXPIRED`（`retryable=true`，`stage="ttl"`）。续期由 `ToolCatalog.ensure_fresh()`（依次协调 `MCPHost` 等来源刷新器）在每轮快照前完成，刷新失败不续期；`TOOL_EXPIRED` 告诉模型"稍后重试"而不是"永久不可用"。
+
+**Q10：MCP 工具和本地工具在生命周期上有什么不同？**
+通道完全相同：都注册进 `ToolRegistry`、都经 `build_snapshot` 裁剪、都由 `ToolRuntime` 12 步（含 4.5）执行。差异只有三处：① schema 来自远端 `inputSchema`（`schema_mode=json_schema`，**不强制** `additionalProperties=false`），参数按 JSON Schema 校验；② 定义带 `source`（`kind="mcp"` + `server_id` / `original_name`）与 `ttl_s`，到期后不进新快照；③ 注册/续期/退役由 `MCPHost` 驱动（`tools/list` 变化 → schema 指纹版本号变化 → 旧版 `retire`），能力面通过 `ToolCatalog` 的 overlay 合并进 `CapabilityProfile`，`repin` 对注入 `catalog` 的 `AgentLoop` 下一轮即时生效。详见 [mcp-integration.md](mcp-integration.md)。
+
 ---
 
 ## 8. 代码与测试索引
@@ -446,13 +480,17 @@ public_tools()（发给模型的唯一出口）
 | 签名与规范化 JSON | `tool_runtime/models.py::canonical_json`、`ToolSchema.signature` |
 | 能力面、租户策略与解析 | `tool_runtime/capability.py` |
 | 启停 / 退役状态持久化 | `tool_runtime/tool_state.py` |
-| schema 反射与参数校验 | `tool_runtime/validation.py::schema_from_model`、`validate_arguments` |
+| schema 反射与参数校验 | `tool_runtime/validation.py::schema_from_model`、`validate_arguments`；`check_external_schema`、`validate_external_arguments`（外部 JSON Schema） |
 | 注册、两级启停、退役、快照、`snapshot_id`、`describe` | `tool_runtime/registry.py` |
-| 12 步流水线、超时、截断、收尾与日志 | `tool_runtime/runtime.py::execute` |
+| 12 步 + 4.5 TTL 流水线、超时、截断、收尾与日志 | `tool_runtime/runtime.py::execute` |
 | 权限通配与风险审批 | `tool_runtime/policy.py` |
 | 上下文、身份四项与预算 | `tool_runtime/context.py` |
 | 4 个工具版本的声明、能力面、租户策略、装配校验 | `tools/__init__.py` |
-| 每轮编排与快照重建 | `agent/loop.py::AgentLoop.run` |
+| MCP 配置、发现注册、TTL 刷新 | `mcp_source/config.py`、`mcp_source/host.py`、`mcp_source/naming.py`、`mcp_source/schema.py` |
+| 能力面 overlay / 能力面合并 / 版本治理 / 刷新协调 | `tool_runtime/catalog.py` 的 `ToolCatalog` |
+| MCP 工具 Handler（参数转发 / 错误映射 / 结果归一化） | `mcp_source/handler.py` |
+| MCP 离线客户端替身 | `mcp_source/fake.py` |
+| 每轮编排、快照重建、刷新钩子与动态能力面解析 | `agent/loop.py::AgentLoop.run`（`tool_refresher` / `catalog`）、`tool_runtime/sources.py::ToolRefresher` |
 | 模型调用 → `ToolCall` 转换 | `llm/adapter.py::to_tool_calls` |
 
 | 阶段 | 对应测试 |
@@ -460,7 +498,8 @@ public_tools()（发给模型的唯一出口）
 | 注册 | `tests/test_tools.py`（工具声明与行为、多版本 schema）、`tests/test_validation.py`（schema 反射、参数校验、同族两版本独立）、`tests/test_capability.py`（重复注册、状态持久化、装配校验）、`tests/test_contract_leak.py`（下发给模型的内容不含 handler/内部字段） |
 | 发现 | `tests/test_capability.py`（能力面白名单、族级停用压过 profile、钉版缺失只跳过）、`tests/test_runtime.py`（漂移三层场景）、`tests/test_agent_loop.py`（每轮重建快照、能力面隐藏工具） |
 | 执行 | `tests/test_runtime.py`（停用 / 退役 / 版本不可用 / 超时 / 截断 / handler 崩溃）、`tests/test_policy.py`（权限裁剪、撤权兜底、风险审批）、`tests/test_validation.py`（错误码与 details） |
+| 注册 / 发现 / 执行（MCP + TTL） | `tests/test_ttl.py`（TTL 过期跳过、续期、`TOOL_EXPIRED`、来源无关校验）、`tests/test_mcp_config.py`（配置解析与校验）、`tests/test_mcp_naming_schema.py`（名称映射与 schema 规范化）、`tests/test_mcp_host.py`（发现、过滤、两阶段落地、`catalog` overlay 与合并、`ensure_mcp_source`）、`tests/test_mcp_execution.py`（经 Runtime 执行、错误映射、结果归一化）、`tests/test_mcp_refresh.py`（刷新单飞、schema 变化 freeze/repin）、`tests/test_mcp_agent.py`（AgentLoop 刷新钩子与 catalog 动态能力面解析）、`tests/test_catalog.py`（overlay 治理、能力面合并、刷新协调、版本治理、协议契约） |
 
 ```powershell
-python -m pytest -q      # 79 passed
+python -m pytest -q      # 172 passed（本地工具 79 + MCP/来源编排 93）
 ```

@@ -63,11 +63,8 @@ class ToolReleaseStatus(str, Enum):
     RETIRED = "retired"  # 不再进入新快照
 
 
-class ToolSourceKind(str, Enum):
-    """工具来源类型：本地实现 or 通过 MCP 接入的远端工具。"""
-
-    LOCAL = "local"
-    MCP = "mcp"
+# 本地工具默认来源类型；外部来源适配层可自定义 kind（如 "mcp"），内核不枚举来源种类
+LOCAL_SOURCE_KIND = "local"
 
 
 @dataclass(frozen=True)
@@ -75,27 +72,31 @@ class ToolSource:
     """工具来源元数据（Registry/Runtime 内部可见，永不下发给模型）。
 
     作用:
-        - 审计与日志归因：回答“这次调用走的是本地工具还是哪个 MCP server”；
-        - MCP 工具调用时还原远端工具名（original_name）；
+        - 审计与日志归因：回答“这次调用走的是本地工具还是哪个外部来源”；
+        - 外部工具调用时还原远端工具名（original_name）；
         - 名称冲突校验：不同来源不允许占用同一个工具名。
+
+    kind 是自由字符串（本地为 ``local``，外部适配层自定义，如 ``mcp``），
+    让内核保持来源无关：来源专属的必填项校验由各自适配层负责。
     """
 
-    kind: ToolSourceKind = ToolSourceKind.LOCAL
+    kind: str = LOCAL_SOURCE_KIND
     server_id: str = ""
     original_name: str = ""
     transport: str = ""
 
     @property
     def label(self) -> str:
-        """人类可读来源标签：本地为 ``local``，MCP 为 ``mcp:<server_id>``。"""
-        if self.kind is ToolSourceKind.MCP:
-            return f"mcp:{self.server_id}"
-        return self.kind.value
+        """人类可读来源标签：无 server_id 时为 kind，否则为 ``<kind>:<server_id>``。"""
+        if self.server_id:
+            return f"{self.kind}:{self.server_id}"
+        return self.kind
 
     def to_describe_dict(self) -> dict[str, Any]:
         """转成 CLI/describe() 展示用的纯 dict（不含任何实现引用）。"""
-        payload: dict[str, Any] = {"kind": self.kind.value}
-        if self.kind is ToolSourceKind.MCP:
+        payload: dict[str, Any] = {"kind": self.kind}
+        # 仅当带有外部来源定位信息时才附带这三个字段，本地工具保持最简形状
+        if self.server_id or self.original_name or self.transport:
             payload.update(
                 {
                     "server_id": self.server_id,
@@ -110,7 +111,7 @@ class SchemaMode(str, Enum):
     """参数契约来源与校验方式。
 
     PYDANTIC    —— 本地工具：schema 由 Handler.ArgsModel 派生，pydantic 校验
-    JSON_SCHEMA —— 远端工具（如 MCP）：schema 来自外部 JSON Schema，按 JSON Schema 校验
+    JSON_SCHEMA —— 外部来源工具（如 MCP）：schema 来自外部 JSON Schema，按 JSON Schema 校验
     """
 
     PYDANTIC = "pydantic"
@@ -123,7 +124,8 @@ class Handler(Protocol):
 
     - name / ArgsModel 为类属性，由 Registry 校验与 schema 生成使用
     - handle 必须是 async；阻塞型实现请在内部用 asyncio.to_thread 包装，否则超时无效
-    - 参数已是校验通过的 pydantic 实例，禁止再信任 arguments_json 原文
+    - 参数已由 Runtime 按 schema_mode 校验通过（本地为 pydantic 实例，外部为 dict），
+      禁止再信任 arguments_json 原文
     """
 
     name: str
@@ -133,7 +135,7 @@ class Handler(Protocol):
         """执行工具的真实逻辑（由 runtime 统一调用，模型永远接触不到）。
 
         参数:
-            args: 已通过 pydantic 校验的强类型参数对象（即 ArgsModel 实例）。
+            args: 已通过 Runtime 校验的参数（本地工具为 ArgsModel 实例，外部来源工具为 dict）。
             ctx:  调用上下文，提供 trace_id、权限、预算等信息。
 
         返回:
@@ -218,7 +220,7 @@ class ToolDefinition:
     version: str = "1"
     tags: tuple[str, ...] = ()
     # ---- 以下三项是内部元数据：进入 Registry 元数据/日志，绝不进入 public_tools() ----
-    # 来源：本地 Handler 还是 MCP 远端工具（决定日志归因与冲突校验）
+    # 来源：本地 Handler 还是外部来源工具（决定日志归因与冲突校验）
     source: ToolSource = field(default_factory=ToolSource)
     # 定义有效期（秒）；None 表示永不过期（本地工具默认）。到期后不再进入新快照
     ttl_s: float | None = None

@@ -241,12 +241,11 @@ class ToolRuntime:
             if drift is not None:
                 return fail(drift)
 
-            # 6. 参数解析 + pydantic 校验（用绑定版本自己的 ArgsModel）
-            #    关键：用的是 definition.handler.ArgsModel，而不是“当前最新版”的模型，
-            #    所以即使 schema 已热更新，旧快照的调用仍按旧版本校验（要么成功，要么漂移报错）
+            # 6. 参数解析 + 按 schema_mode 校验（用绑定版本自己的契约）
+            #    关键：旧快照的调用按旧版本的 schema 校验（要么成功，要么漂移报错）
             stage = "validation"
             try:
-                # 本地工具用绑定版本的 ArgsModel；MCP 远端工具按外部 JSON Schema 校验
+                # 外部来源工具按外部 JSON Schema 校验；本地工具用绑定版本的 ArgsModel
                 if definition.schema_mode is SchemaMode.JSON_SCHEMA:
                     args = validate_external_arguments(definition.schema.parameters, call.arguments_json)
                 else:
@@ -579,8 +578,8 @@ class ToolRuntime:
             error_internal=error.to_audit_dict()["internal_details"] if error else None,
             duration_ms=duration_ms,
             truncated=truncated,
-            # 来源归因只进日志：本地 local / MCP 记为 mcp:<server_id>
-            source_kind=definition.source.kind.value if definition else None,
+            # 来源归因只进日志：本地 local / 外部来源记为 <kind>:<server_id>
+            source_kind=definition.source.kind if definition else None,
             server_id=definition.source.server_id or None if definition else None,
             # 参数只记摘要（脱敏 + 截断），避免把敏感值写进日志
             arguments=summarize_arguments(self._peek_arguments(call)),

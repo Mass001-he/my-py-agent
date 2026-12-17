@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from mcp_runtime import (
+from mcp_source import (
     FakeMCPClient,
     MCPConfig,
     MCPConfigError,
@@ -15,15 +15,17 @@ from mcp_runtime import (
     MCPProtocolError,
     MCPServerConfig,
     MCPToolInfo,
+    ensure_mcp_source,
     normalize_input_schema,
     version_from_signature,
 )
 from tool_runtime.capability import CapabilityProfile, TenantPolicy
+from tool_runtime.catalog import ToolCatalogError
 from tool_runtime.models import (
     RiskLevel,
     SchemaMode,
     ToolReleaseStatus,
-    ToolSourceKind,
+    ToolSource,
 )
 from tool_runtime.registry import ToolRegistry, build_definition
 from tool_runtime.runtime import ToolRuntime
@@ -86,7 +88,7 @@ def test_start_registers_mapped_tools_with_source_ttl_and_governance() -> None:
         definition = registry.get(MCP_TOOL, echo_version)
         assert definition is not None
         assert definition.schema_mode is SchemaMode.JSON_SCHEMA
-        assert definition.source.kind is ToolSourceKind.MCP
+        assert definition.source.kind == "mcp"
         assert definition.source.server_id == "demo"
         assert definition.source.original_name == "echo"
         assert definition.source.transport == "stdio"
@@ -101,7 +103,7 @@ def test_start_registers_mapped_tools_with_source_ttl_and_governance() -> None:
         assert registry.expires_at(MCP_TOOL, echo_version) == 30.0
 
         # 暴露策略写入 overlay：只注入 profile，不改基础能力面
-        assert host.profile_overlays() == {
+        assert host.catalog.overlays == {
             "ops": {
                 MCP_TOOL: echo_version,
                 "mcp_demo_danger_op": danger_version,
@@ -129,7 +131,7 @@ def test_default_deny_when_include_tools_empty() -> None:
     )
     try:
         assert registry.names() == []
-        assert host.profile_overlays() == {}
+        assert host.catalog.overlays == {}
     finally:
         run(host.aclose())
 
@@ -210,7 +212,7 @@ def test_name_conflict_with_local_tool_raises_and_closes_client() -> None:
     assert host.is_started is False
     assert client.closed is True
     assert registry.versions(MCP_TOOL) == ["1.0.0"]
-    assert registry.get(MCP_TOOL, "1.0.0").source.kind is ToolSourceKind.LOCAL
+    assert registry.get(MCP_TOOL, "1.0.0").source.kind == "local"
 
 
 def test_name_conflict_between_two_servers_mapping_same_name() -> None:
@@ -293,8 +295,8 @@ def test_skip_policy_isolates_failing_server() -> None:
         assert bad.closed is True
         assert good.closed is False
         assert registry.names() == ["mcp_good_echo"]
-        assert list(host.profile_overlays()) == ["ops"]
-        assert list(host.profile_overlays()["ops"]) == ["mcp_good_echo"]
+        assert list(host.catalog.overlays) == ["ops"]
+        assert list(host.catalog.overlays["ops"]) == ["mcp_good_echo"]
     finally:
         run(host.aclose())
 
@@ -334,8 +336,8 @@ def test_registered_but_unexposed_tool_is_invisible_to_model() -> None:
     )
     try:
         assert registry.names() == [MCP_TOOL]
-        assert host.profile_overlays() == {}
-        merged = host.build_profiles(_empty_profiles())
+        assert host.catalog.overlays == {}
+        merged = host.catalog.merge_profiles(_empty_profiles())
         snapshot = registry.build_snapshot(profile=merged["ops"], ctx=make_ctx())
         assert snapshot.names() == []
 
@@ -351,8 +353,8 @@ def test_registered_but_unexposed_tool_is_invisible_to_model() -> None:
         run(host.aclose())
 
 
-def test_build_profiles_merges_overlay_without_mutating_base() -> None:
-    """overlay 合并：新 profile 同时包含基础工具与 MCP 工具，基础能力面本身不被修改。"""
+def test_catalog_merge_profiles_merges_overlay_without_mutating_base() -> None:
+    """overlay 合并（ToolCatalog）：新 profile 同时包含基础工具与 MCP 工具，基础能力面本身不被修改。"""
     clock = FakeClock()
     registry = ToolRegistry(clock=clock)
 
@@ -379,7 +381,7 @@ def test_build_profiles_merges_overlay_without_mutating_base() -> None:
         from tools import validate_assembly
 
         base = {"ops": CapabilityProfile(name="ops", tools={"local_echo": "1"})}
-        merged = host.build_profiles(base)
+        merged = host.catalog.merge_profiles(base)
         echo_version = version_from_signature(normalize_input_schema(ECHO_SCHEMA))
         assert merged["ops"].tools == {"local_echo": "1", MCP_TOOL: echo_version}
         # 基础能力面未被就地修改
@@ -394,23 +396,23 @@ def test_build_profiles_merges_overlay_without_mutating_base() -> None:
         run(host.aclose())
 
 
-def test_build_profiles_rejects_unknown_profile_and_pin_conflict() -> None:
-    """overlay 指向不存在的能力面、或与基础钉版冲突：合并期直接失败。"""
+def test_catalog_merge_profiles_rejects_unknown_profile_and_pin_conflict() -> None:
+    """overlay 指向不存在的能力面、或与基础钉版冲突：目录合并期直接失败（ToolCatalogError）。"""
     _registry, _client, host, _clock = _start_host(
         [tool_info("echo")],
         server_overrides={"expose_to_profiles": ("ghost",)},
     )
     try:
-        with pytest.raises(MCPHostError, match="不存在的能力面"):
-            host.build_profiles(_empty_profiles())
+        with pytest.raises(ToolCatalogError, match="不存在的能力面"):
+            host.catalog.merge_profiles(_empty_profiles())
     finally:
         run(host.aclose())
 
     _registry2, _client2, host2, _clock2 = _start_host([tool_info("echo")])
     try:
         conflicting = {"ops": CapabilityProfile(name="ops", tools={MCP_TOOL: "legacy_version"})}
-        with pytest.raises(MCPHostError, match="冲突"):
-            host2.build_profiles(conflicting)
+        with pytest.raises(ToolCatalogError, match="冲突"):
+            host2.catalog.merge_profiles(conflicting)
     finally:
         run(host2.aclose())
 
@@ -442,3 +444,18 @@ def test_start_acquires_and_releases_clients_via_context_manager() -> None:
 def test_mcp_config_error_is_value_error_subclass() -> None:
     """MCPConfigError 属于配置错误（ValueError 子类），与既有配置装配错误语义一致。"""
     assert issubclass(MCPConfigError, ValueError)
+
+
+def test_ensure_mcp_source_rejects_incomplete_metadata() -> None:
+    """MCP 来源元数据完整性由适配层校验（内核 Registry 不再承担 MCP 专属约束）。"""
+    valid = ToolSource(kind="mcp", server_id="demo", original_name="echo")
+    assert ensure_mcp_source(valid) is valid
+
+    bad_sources = (
+        ToolSource(kind="local", server_id="demo", original_name="echo"),  # 非 mcp 来源
+        ToolSource(kind="mcp", original_name="echo"),  # 缺 server_id
+        ToolSource(kind="mcp", server_id="demo"),  # 缺 original_name
+    )
+    for bad in bad_sources:
+        with pytest.raises(MCPHostError, match="MCP 来源元数据不完整"):
+            ensure_mcp_source(bad)

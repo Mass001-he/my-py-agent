@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from mcp_runtime.naming import MAX_NAME_LENGTH, map_tool_name
-from mcp_runtime.schema import (
+from mcp_source.naming import MAX_NAME_LENGTH, map_tool_name
+from mcp_source.schema import (
     MAX_SCHEMA_DEPTH,
     MAX_SCHEMA_PROPERTIES,
     MCPSchemaError,

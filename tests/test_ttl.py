@@ -25,7 +25,6 @@ from tool_runtime.models import (
     ToolDefinition,
     ToolSchema,
     ToolSource,
-    ToolSourceKind,
 )
 from tool_runtime.registry import ToolRegistry, build_definition, build_external_definition
 from tool_runtime.runtime import ToolRuntime
@@ -88,7 +87,7 @@ class FakeClock:
 
 
 def _mcp_source(server_id: str = "demo", original_name: str = "echo") -> ToolSource:
-    return ToolSource(kind=ToolSourceKind.MCP, server_id=server_id, original_name=original_name, transport="stdio")
+    return ToolSource(kind="mcp", server_id=server_id, original_name=original_name, transport="stdio")
 
 
 def _external_definition(
@@ -129,7 +128,7 @@ def test_external_definition_registers_without_additional_properties_false() -> 
     definition = registry.get(MCP_TOOL, MCP_VERSION)
     assert definition is not None
     assert definition.schema_mode is SchemaMode.JSON_SCHEMA
-    assert definition.source.kind is ToolSourceKind.MCP
+    assert definition.source.kind == "mcp"
     assert definition.source.server_id == "demo"
     assert definition.source.original_name == "echo"
     assert definition.source.label == "mcp:demo"
@@ -168,16 +167,17 @@ def test_local_pydantic_definition_still_requires_additional_properties_false() 
         registry.register(replace(bad, version="2"))
 
 
-def test_external_definition_rejects_bad_schema_and_incomplete_source() -> None:
-    """外部定义注册期校验：非法 JSON Schema、缺失 MCP 来源标识、非法 ttl 都必须拒绝。"""
+def test_external_definition_rejects_bad_schema_and_ttl_but_is_source_agnostic() -> None:
+    """外部定义注册期校验：非法 JSON Schema、非法 ttl 必须拒绝；来源完整性由适配层约束（内核不枚举来源）。"""
     registry = ToolRegistry()
     bad_schema = {"type": "object", "properties": {"x": {"type": "not-a-type"}}}
     with pytest.raises(ValueError):
         registry.register(_external_definition(parameters=bad_schema))
 
-    incomplete_source = ToolSource(kind=ToolSourceKind.MCP, server_id="demo")
-    with pytest.raises(ValueError, match="server_id/original_name"):
-        registry.register(_external_definition(source=incomplete_source))
+    # 内核只做来源无关校验：缺少 server_id/original_name 的外部来源也能注册
+    incomplete_source = ToolSource(kind="mcp", server_id="demo")
+    registry.register(_external_definition(source=incomplete_source, version="incomplete1"))
+    assert registry.get(MCP_TOOL, "incomplete1").source.kind == "mcp"
 
     with pytest.raises(ValueError, match="ttl_s"):
         registry.register(_external_definition(ttl_s=0.0))

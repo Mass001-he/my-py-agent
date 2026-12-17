@@ -30,17 +30,19 @@ from __future__ import annotations
 
 import time  # perf_counter 计总耗时（单调时钟，不受系统时间回拨影响）
 from dataclasses import dataclass, field  # 结果数据类 + list 字段默认值
-from typing import Any, Callable, Protocol, runtime_checkable  # 事件回调、刷新钩子与消息字典的类型
+from typing import Any, Callable  # 事件回调与消息字典的类型
 
 # ---- LLM 适配层：在“厂商返回格式”与“内部消息格式”之间互转，本层只面对后者 ----
 from llm.adapter import assistant_message, to_tool_calls
 from llm.base import LLMClient, LLMError  # 协议 + 唯一的可捕获 LLM 异常
-# ---- 运行时内核：本层只用到“能力面 / 上下文 / 结果模型 / 注册表 / 执行器”五样东西 ----
+# ---- 运行时内核：本层只用到“能力面 / 上下文 / 结果模型 / 注册表 / 执行器 / 目录 / 刷新契约” ----
 from tool_runtime.capability import CapabilityProfile  # 决定模型可见工具与钉版
+from tool_runtime.catalog import ToolCatalog, ToolCatalogError  # 能力面合并与刷新协调（可选注入）
 from tool_runtime.context import ToolContext  # 身份 / 权限 / 预算
 from tool_runtime.models import ToolResultMessage  # 回喂给模型的工具结果
 from tool_runtime.registry import ToolRegistry  # 每轮重建快照
 from tool_runtime.runtime import ToolRuntime  # 唯一的工具执行入口
+from tool_runtime.sources import ToolRefresher  # 内核定义的刷新钩子契约
 
 # 系统提示词只约束“行为”，不下发任何工具实现细节；
 # 它和“模型能看到哪些工具”是两件事：后者由能力面决定，模型改提示词也越不过去。
@@ -54,20 +56,6 @@ DEFAULT_SYSTEM_PROMPT = """你是一个演示「工具调用运行时」的助�
 # 事件回调签名：(事件名, 事件数据)。CLI 用它实时打印，测试里可直接收集断言。
 # 注意：它是旁路输出，不参与控制流——即使展示层什么都不做，闭环也照常完成。
 EventHook = Callable[[str, dict[str, Any]], None]
-
-
-@runtime_checkable
-class ToolRefresher(Protocol):
-    """快照前刷新钩子（MCPHost 实现）：在每轮 build_snapshot 前刷新过期工具。
-
-    约定:
-        ensure_fresh() 内部自行兜底单个 server 的刷新失败，不向循环抛业务异常；
-        刷新完成后下一轮的 build_snapshot 才能看到续期/新版本的工具。
-    """
-
-    async def ensure_fresh(self) -> None:
-        """刷新到期的外部工具定义（无到期项时应近似零开销）。"""
-        ...
 
 
 @dataclass
@@ -115,6 +103,7 @@ class AgentLoop:
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         on_event: EventHook | None = None,
         tool_refresher: ToolRefresher | None = None,
+        catalog: ToolCatalog | None = None,
     ) -> None:
         """注入依赖（全部构造注入，便于用 Fake 替换）。
 
@@ -128,7 +117,9 @@ class AgentLoop:
             system_prompt: 系统提示词。
             on_event: 可选事件回调（event 名, 数据字典），用于 CLI 实时展示。
             tool_refresher: 可选工具刷新钩子（如 MCPHost）：每轮构建快照前调用
-                ensure_fresh()，让 TTL 到期的远端定义先刷新；None 表示不刷新。
+                ensure_fresh()，让 TTL 到期的远端定义先刷新；None 时回退用 catalog 刷新。
+            catalog: 可选工具目录（能力面合并 + 刷新协调）；注入后每轮按 profile 名动态解析
+                最新能力面，来源 repin/pin 下一轮即时生效。
         """
         # 全部字段都是“注入进来”的，本类自己不 new 任何依赖——
         # 这样测试可以传 FakeLLM + 临时 registry，而生产传真实对象，逻辑完全一致
@@ -139,7 +130,9 @@ class AgentLoop:
         self.max_turns = max_turns  # 硬上限：模型反复调工具也逃不出这个圈数
         self.system_prompt = system_prompt  # 固定的第一条 system 消息
         self.on_event = on_event  # 可为 None：无展示层时静默
-        self.tool_refresher = tool_refresher  # 可为 None：无 MCP 等外部工具或由外层手动刷新
+        self.catalog = catalog  # 可为 None：未接入目录治理时退回静态 profile
+        # 显式传入的刷新钩子优先；否则由 catalog 承担（ToolCatalog 满足 ToolRefresher 契约）
+        self.tool_refresher = tool_refresher if tool_refresher is not None else catalog
 
     def _emit(self, event: str, payload: dict[str, Any]) -> None:
         """发送一个事件（未注册回调时静默忽略）。
@@ -151,6 +144,25 @@ class AgentLoop:
         # 空值判断而不是“默认空函数”：少一层调用，且便于测试断言 on_event is None
         if self.on_event is not None:
             self.on_event(event, payload)
+
+    def _resolve_profile(self) -> CapabilityProfile:
+        """解析本轮使用的能力面：接入 catalog 时动态取合并后的最新钉版。
+
+        返回:
+            本轮构建快照使用的 CapabilityProfile。
+
+        说明:
+            未接入 catalog 时直接返回构造时传入的 profile（可被 REPL 改写）；
+            接入 catalog 时按 profile 名解析合并后的能力面，来源 repin/pin 下一轮即时生效；
+            若 catalog 中未配置该能力面（例如独立测试只传了静态 profile），回退到静态 profile。
+        """
+        if self.catalog is not None:
+            try:
+                return self.catalog.profile(self.profile.name)
+            except ToolCatalogError:
+                # catalog 未配置该能力面：退回构造时传入的静态 profile，保持兼容
+                return self.profile
+        return self.profile
 
     async def run(self, user_message: str, ctx: ToolContext) -> AgentRunResult:
         """跑完一次完整闭环。
@@ -180,8 +192,10 @@ class AgentLoop:
             if self.tool_refresher is not None:
                 await self.tool_refresher.ensure_fresh()
             # 每轮重建快照：工具热停用/定义变更能从下一轮起生效；
-            # 能力面与迁移身份都来自宿主，不随对话内容变化
-            snapshot = self.registry.build_snapshot(profile=self.profile, ctx=ctx)
+            # 能力面与迁移身份都来自宿主，不随对话内容变化；
+            # 接入 catalog 时按名动态解析能力面，来源 repin 的新钉版本轮即可见
+            profile = self._resolve_profile()
+            snapshot = self.registry.build_snapshot(profile=profile, ctx=ctx)
             # 事件 1：告诉展示层“本轮模型看得见哪些工具”——排查“AI 为何不用某工具”的第一现场
             self._emit(
                 "llm.turn",
